@@ -7,15 +7,31 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     const auto dir = juce::File::getCurrentWorkingDirectory().getChildFile (argc > 1 ? argv[1] : ".");
     GlowProcessor p;
-    p.setPlayConfigDetails (2, 2, 48000.0, 512);
+    p.enableAllBuses();
+    p.setRateAndBufferSizeDetails (48000.0, 512);
     p.prepareToPlay (48000.0, 512);
     auto set = [&p] (const char* id, float v) { auto* rp = p.apvts.getParameter (id); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); };
-    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 3); set ("wetEqGain1", 6); set ("wetEqGain4", 4); set ("wetEqGain3", -3); set ("wetCompOn", 1);
+    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 1); set ("wetEqLowShelf", 0); set ("wetEqFreq1", 60); set ("wetEqDynRange1", -9); set ("wetEqDynExt1", 1); set ("wetEqGain4", 4); set ("wetEqGain3", -3);
+    set ("wetEqBand5On", 1); set ("wetEqFreq5", 220); set ("wetEqGain5", -4); set ("wetCompExt", 1); set ("wetCompOn", 1);
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     auto* glow = dynamic_cast<GlowEditor*> (ed.get());
     auto shot = [&] (const char* name)
     {
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+        // a bass-ish noise, with a 60 Hz "kick" on the sidechain
+        juce::Random rnd (3); juce::MidiBuffer m; float lp = 0.0f; double ph = 0.0;
+        for (int k = 0; k < 60; ++k)
+        {
+            juce::AudioBuffer<float> b (4, 512);
+            for (int i = 0; i < 512; ++i)
+            {
+                lp += 0.03f * (rnd.nextFloat() * 2.0f - 1.0f - lp); ph += 60.0 / 48000.0;
+                b.setSample (0, i, lp); b.setSample (1, i, lp);
+                const float kick = 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * ph);
+                b.setSample (2, i, kick); b.setSample (3, i, kick);
+            }
+            p.processBlock (b, m);
+            if (k % 6 == 5) juce::MessageManager::getInstance()->runDispatchLoopUntil (40);
+        }
         const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
         auto f = dir.getChildFile (name); f.deleteFile();
         juce::FileOutputStream os (f); juce::PNGImageFormat().writeImageToStream (img, os);

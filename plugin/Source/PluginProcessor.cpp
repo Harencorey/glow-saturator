@@ -4,6 +4,7 @@
 GlowProcessor::GlowProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withInput ("Sidechain", juce::AudioChannelSet::stereo(), false)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, &undoManager, "GLOW", createLayout())
 {
@@ -34,12 +35,17 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
 {
     auto get = [&s, &p] (const juce::String& id) { auto* v = s.getRawParameterValue (p + id); jassert (v != nullptr); return v; };
     eqOn = get ("EqOn");
-    for (int b = 0; b < 4; ++b)
+    for (int b = 0; b < EqSettings::kBands; ++b)
     {
         f[b] = get ("EqFreq" + juce::String (b + 1));
         g[b] = get ("EqGain" + juce::String (b + 1));
         q[b] = get ("EqQ" + juce::String (b + 1));
         bandOn[b] = get ("EqBand" + juce::String (b + 1) + "On");
+        dR[b] = get ("EqDynRange" + juce::String (b + 1));
+        dT[b] = get ("EqDynThresh" + juce::String (b + 1));
+        dA[b] = get ("EqDynAttack" + juce::String (b + 1));
+        dRel[b] = get ("EqDynRelease" + juce::String (b + 1));
+        dX[b] = get ("EqDynExt" + juce::String (b + 1));
     }
     lowShelf = get ("EqLowShelf");
     highShelf = get ("EqHighShelf");
@@ -57,16 +63,20 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
     eqVoice = get ("EqVoice");
     compVoice = get ("CompVoice");
     compEmph = get ("CompEmph");
+    compExt = get ("CompExt");
 }
 
 void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
 {
     st.levelDb = 0.0f;   // each path's level is the Mix's job
     st.eq.on = eqOn->load() > 0.5f;
-    for (int b = 0; b < 4; ++b)
+    for (int b = 0; b < EqSettings::kBands; ++b)
     {
         st.eq.freq[b] = f[b]->load(); st.eq.gain[b] = g[b]->load(); st.eq.q[b] = q[b]->load();
         st.eq.bandOn[b] = bandOn[b]->load() > 0.5f;
+        st.eq.dynRange[b] = dR[b]->load(); st.eq.dynThresh[b] = dT[b]->load();
+        st.eq.dynAttack[b] = dA[b]->load(); st.eq.dynRelease[b] = dRel[b]->load();
+        st.eq.dynExt[b] = dX[b]->load() > 0.5f;
     }
     st.eq.lowShelf = lowShelf->load() > 0.5f;
     st.eq.highShelf = highShelf->load() > 0.5f;
@@ -83,6 +93,7 @@ void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
     st.compFirst = compFirst->load() > 0.5f;
     st.eq.voice = (int) std::lround (eqVoice->load());
     st.comp.voice = (int) std::lround (compVoice->load());
+    st.comp.extKey = compExt->load() > 0.5f;
     st.comp.detectorEmph = compEmph->load() > 0.5f;
 }
 
@@ -230,6 +241,30 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "EqVoice", 1 }, P + "EQ Voice", ev, (int) EqVoice::open));
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "CompVoice", 1 }, P + "Comp Voice", cv, (int) CompVoice::stress));
         l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompEmph", 1 }, P + "Comp Detector Emphasis", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompExt", 1 }, P + "Comp Sidechain", false));
+        auto id = [&p] (const String& s) { return (p + s).toStdString(); };
+        const EqSettings def;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            const String n (b + 1), B = P + "EQ " + n;
+            if (b >= 4)   // bands 5-8: added from the curve, so they start switched off
+            {
+                addFloat (l, id ("EqFreq" + n), B + " Freq", freqRange (20.0f, 20000.0f, 1000.0f), def.freq[b], hz);
+                addFloat (l, id ("EqGain" + n), B + " Gain", { -18.0f, 18.0f, 0.01f }, 0.0f, db);
+                NormalisableRange<float> qr (0.1f, 10.0f, 0.001f);
+                qr.setSkewForCentre (1.0f);
+                addFloat (l, id ("EqQ" + n), B + " Q", qr, def.q[b], qText);
+                l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqBand" + n + "On", 1 }, B + " On", false));
+            }
+            NormalisableRange<float> da (0.1f, 100.0f, 0.01f), dr (5.0f, 2000.0f, 0.1f);
+            da.setSkewForCentre (5.0f); dr.setSkewForCentre (150.0f);
+            addFloat (l, id ("EqDynRange" + n), B + " Dyn Range", { -18.0f, 18.0f, 0.01f }, 0.0f,
+                      [db] (float v, int k) { return std::abs (v) < 0.05f ? String ("Off") : db (v, k); });
+            addFloat (l, id ("EqDynThresh" + n), B + " Dyn Threshold", { -60.0f, 0.0f, 0.01f }, def.dynThresh[b], db);
+            addFloat (l, id ("EqDynAttack" + n), B + " Dyn Attack", da, def.dynAttack[b], ms);
+            addFloat (l, id ("EqDynRelease" + n), B + " Dyn Release", dr, def.dynRelease[b], ms);
+            l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynExt" + n, 1 }, B + " Dyn Sidechain", false));
+        }
     }
     return l;
 }
@@ -239,6 +274,8 @@ bool GlowProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
     const auto& out = layouts.getMainOutputChannelSet();
     if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
         return false;
+    const auto sc = layouts.inputBuses.size() > 1 ? layouts.getChannelSet (true, 1) : juce::AudioChannelSet::disabled();
+    if (! sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo()) return false;
     return out == layouts.getMainInputChannelSet();
 }
 
@@ -326,11 +363,20 @@ void GlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
 
     // Some hosts occasionally send blocks larger than announced; process in chunks
     // so the oversampler never exceeds the size it was prepared for.
-    juce::dsp::AudioBlock<float> block (buffer);
+    auto mainBuf = getBusBuffer (buffer, true, 0);
+    juce::dsp::AudioBlock<float> block (mainBuf);
+    auto* scBus = getBus (true, 1);
+    const bool sc = scBus != nullptr && scBus->isEnabled() && scBus->getNumberOfChannels() > 0;
+    auto scBufIn = sc ? getBusBuffer (buffer, true, 1) : juce::AudioBuffer<float>();
     for (size_t start = 0; start < block.getNumSamples(); start += (size_t) maxBlock)
     {
         auto sub = block.getSubBlock (start, juce::jmin ((size_t) maxBlock, block.getNumSamples() - start));
-        dsp.process (sub);
+        if (sc)
+        {
+            const auto k = juce::dsp::AudioBlock<float> (scBufIn).getSubBlock (start, sub.getNumSamples());
+            dsp.process (sub, &k);
+        }
+        else dsp.process (sub);
     }
 }
 

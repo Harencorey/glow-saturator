@@ -121,6 +121,9 @@ public:
         dryOversampler->initProcessing ((size_t) maxBlock);
         jassert (std::abs (dryOversampler->getLatencyInSamples() - oversampler->getLatencyInSamples()) < 1.0e-6f);
         dryBuf.setSize (channels, maxBlock, false, true, true);
+        scBuf.setSize (2, maxBlock, false, true, true);
+        scRing.setSize (2, (int) std::ceil (oversampler->getLatencyInSamples()) + maxBlock + 8, false, true, true);
+        scRing.clear(); scPos = 0;
         // each path's EQ + comp (the comps run oversampled; both strips always run, so the
         // latency never changes and Dry and Wet stay aligned)
         dryStrip.prepare (sr, channels, maxBlock);
@@ -230,7 +233,8 @@ public:
         smMixD.setTargetValue (1.0f - m);
     }
 
-    void process (juce::dsp::AudioBlock<float>& block)
+    // sc: the external sidechain, same length as block (nullptr = nothing connected)
+    void process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sc = nullptr)
     {
         // The envelope follower moves Drive; run in short chunks while it's active so the
         // movement is smooth whatever the host's buffer size.
@@ -238,22 +242,45 @@ public:
         // the same moments whatever buffer size the host uses (realtime and bounces match).
         const int total = (int) block.getNumSamples();
         const bool chunked = std::abs (params.envAmount) > 0.01f || std::abs (envOffset) > 0.01f;
-        if (! chunked) { processChunk (block); sampleCount += total; return; }
+        if (! chunked) { processChunk (block, sc); sampleCount += total; return; }
         for (int start = 0; start < total;)
         {
             const int len = juce::jmin (total - start, kEnvChunk - (int) (sampleCount % kEnvChunk));
             auto sub = block.getSubBlock ((size_t) start, (size_t) len);
-            processChunk (sub);
+            if (sc != nullptr) { const auto scSub = sc->getSubBlock ((size_t) start, (size_t) len); processChunk (sub, &scSub); }
+            else processChunk (sub, nullptr);
             start += len;
             sampleCount += len;
         }
     }
 
-    void processChunk (juce::dsp::AudioBlock<float>& block)
+    void processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* scIn)
     {
         const int n = (int) block.getNumSamples();
         const int nch = juce::jmin ((int) block.getNumChannels(), channels);
         if (n == 0) return;
+        // the sidechain, delayed by the tube stage's oversampling so it meets the audio in time at the strips
+        juce::dsp::AudioBlock<float> scBlock = juce::dsp::AudioBlock<float> (scBuf).getSubBlock (0, (size_t) n);
+        if (scIn != nullptr)
+        {
+            const int len = scRing.getNumSamples(), d = (int) std::round (oversampler->getLatencyInSamples());
+            for (int c = 0; c < 2; ++c)
+            {
+                const auto* x = scIn->getChannelPointer ((size_t) juce::jmin (c, (int) scIn->getNumChannels() - 1));
+                auto* ring = scRing.getWritePointer (c);
+                auto* y = scBlock.getChannelPointer ((size_t) c);
+                for (int i = 0; i < n; ++i)
+                {
+                    const int w = (scPos + i) % len;
+                    ring[w] = x[i];
+                    y[i] = ring[(w - d + len) % len];
+                }
+            }
+            scPos = (scPos + n) % len;
+            tapSc.push (scBlock);
+        }
+        const auto* sc = scIn != nullptr ? &scBlock : nullptr;
+        scPresent.store (sc != nullptr);
         measureLoudness (block, nch, n, true);   // input loudness, before anything touches it
         if (firstBlock) smIn.setCurrentAndTargetValue (smIn.getTargetValue());
         if (smIn.isSmoothing() || std::abs (smIn.getTargetValue() - 1.0f) > 1.0e-6f)
@@ -320,8 +347,6 @@ public:
             postEqF.plan (mirror, true, n, false);   // linked pair: ordinary filters, exact inverse
         }
         const bool dryActive = dryHeard;
-        wetStrip.planEq (params.wet, wetHeard, n, dryHeard);
-        dryStrip.planEq (params.dry, dryActive, n, wetHeard);
 
         // dry path: copy of the input through the same oversampling filters + phase-match all-passes
         // (also run while Keep lows needs that clean, time-aligned copy)
@@ -613,8 +638,10 @@ public:
 
         // each path's EQ + comp, then the Mix (a dry path the Mix has faded out costs nothing)
         auto wetBlock = block.getSubsetChannelBlock (0, (size_t) nch);
-        wetStrip.process (wetBlock, params.wet, dryStrip);
-        dryStrip.process (dry, params.dry, wetStrip);
+        wetStrip.planEq (params.wet, wetHeard, wetBlock, sc, dryHeard);
+        dryStrip.planEq (params.dry, dryActive, dry, sc, wetHeard);
+        wetStrip.process (wetBlock, params.wet, dryStrip, sc);
+        dryStrip.process (dry, params.dry, wetStrip, sc);
         // Mix: linear crossfade (the paths are phase-locked copies, so equal-power would bump the middle)
         {
             const bool moving = smMixW.isSmoothing();
@@ -897,7 +924,7 @@ private:
     void applyBandSolo (juce::dsp::AudioBlock<float>& block, int nch, int n)
     {
         const int path = eqSoloPath.load(), band = eqSoloBand.load();
-        const bool want = path > 0 && band >= 0 && band < 4;
+        const bool want = path > 0 && band >= 0 && band < EqSettings::kBands;
         if (! want && soloMix <= 0.0f) return;
         if (want)
         {
@@ -948,13 +975,18 @@ private:
     std::vector<Channel> ch;
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
     std::unique_ptr<juce::dsp::Oversampling<float>> dryOversampler;
-    juce::AudioBuffer<float> dryBuf;
+    juce::AudioBuffer<float> dryBuf, scBuf, scRing;   // scRing: the sidechain's delay line
+    int scPos = 0;
+    std::atomic<bool> scPresent { false };
     ChannelStrip dryStrip, wetStrip;
 
 public:
     // meters for the UI (call from the message thread)
     float dryGainReductionDb() const { return dryStrip.getGainReductionDb(); }
     float wetGainReductionDb() const { return wetStrip.getGainReductionDb(); }
+    bool hasSidechain() const { return scPresent.load(); }
+    SpectrumTap tapSc;
+    ChannelStrip& strip (bool wet) { return wet ? wetStrip : dryStrip; }
     float dryMakeupDb() const { return dryStrip.getMakeupDb(); }
     float wetMakeupDb() const { return wetStrip.getMakeupDb(); }
     // input (after the Input trim) and output peaks, per channel, since the last call

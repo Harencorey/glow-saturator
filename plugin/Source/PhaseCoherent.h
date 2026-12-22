@@ -208,20 +208,21 @@ namespace Coherent
         void snapNext() { snap = true; }
 
         void setKind (Kind k) { kind = k; }
-        void setMatched (bool on) { if (on != matched) { matched = on; dirty = true; } }   // analog-matched designs
+        void setMatched (bool on) { matched = on; }   // analog-matched designs (glides over, 30 ms)
         Kind getKind() const { return kind; }
 
         // Build this block's plan. For the high-pass, 'gainDb' is ignored and 'enabled'
         // means the knob is above Off.
         // coherent: the other path is audible, so phase-lock (else use the ordinary filter)
-        void plan (bool enabled, float freq, float gainDb, float q, int n, bool coherent = true)
+        // dyn: dynamic EQ, an extra gain in dB for each segment (nullptr = a static band)
+        void plan (bool enabled, float freq, float gainDb, float q, int n, bool coherent = true, const float* dyn = nullptr)
         {
             if (isHighPass (kind)) coherent = kind != Kind::highPass6;   // 6 dB/oct: always the ordinary filter
             numSegs = (n + kSeg - 1) / kSeg;
             const double tf = juce::jlimit (5.0, 0.45 * sr, (double) freq);
             const double tq = juce::jmax (0.1, (double) q);
             const double tg = isHighPass (kind) ? 0.0 : (double) gainDb;
-            const bool need = isHighPass (kind) ? enabled : (enabled && std::abs (tg) >= 0.01);
+            const bool need = isHighPass (kind) ? enabled : (enabled && (std::abs (tg) >= 0.01 || dyn != nullptr));
 
             bool snapped = false;
             if (snap)
@@ -230,6 +231,8 @@ namespace Coherent
                 curF = tf; curQ = tq; curG = tg;
                 active = need; e = 0.0f; en = need ? 1.0f : 0.0f; m = need ? 1.0f : 0.0f;
                 kc = coherent ? 1.0f : 0.0f;
+                mt = matched ? 1.0f : 0.0f;
+                gDyn = 0.0;
                 dirty = true;
             }
 
@@ -241,7 +244,10 @@ namespace Coherent
                 kc = coherent ? juce::jmin (1.0f, kc + dK) : juce::jmax (0.0f, kc - dK);
                 seg.k1 = kc;
                 const double pf = curF, pq = curQ, pg = curG;
-                const float pe = e, pen = en;
+                const float pe = e, pen = en, pmt = mt;
+                const double pd = gDyn;
+                gDyn = dyn != nullptr ? (double) dyn[s] : 0.0;
+                mt = matched ? juce::jmin (1.0f, mt + dEn) : juce::jmax (0.0f, mt - dEn);
                 // HPF switching off: glide down to the bottom first, crossfade out down there
                 const double tfe = (isHighPass (kind) && ! need) ? kHpOffHz : tf;
                 curF = std::exp (aGlide * std::log (curF) + (1.0 - aGlide) * std::log (tfe));
@@ -282,7 +288,7 @@ namespace Coherent
                     else if (active)
                     {
                         en = juce::jmax (0.0f, en - dEn);
-                        if (std::abs (curG * en) < 0.01)
+                        if (std::abs ((curG + gDyn) * en) < 0.01)
                         {
                             en = 0.0f;
                             if (e < kMaxE) e = juce::jmin (kMaxE, e + dE);
@@ -292,19 +298,25 @@ namespace Coherent
                         }
                     }
                     seg.m1 = m;
-                    gEff = curG * en;
+                    gEff = (curG + gDyn) * en;
                     seg.active = active;
                     if (active && ! need && m <= 0.0f) active = false;   // from the next segment on
                 }
 
                 if (seg.active)
                 {
-                    if (dirty || seg.fresh || ne (pf, curF) || ne (pq, curQ) || ne (pg, curG) || ne ((double) pe, (double) e) || ne ((double) pen, (double) en))
+                    if (dirty || seg.fresh || ne (pf, curF) || ne (pq, curQ) || ne (pg, curG) || ne ((double) pe, (double) e) || ne ((double) pen, (double) en) || ne (pd, gDyn) || ne ((double) pmt, (double) mt))
                     {
                         const double qEff = curQ * std::pow (10.0, (double) e);
-                        const bool mt = matched && ! isHighPass (kind);
-                        coeffs = mt ? designMatched (kind, curF, 0.5 * gEff, qEff, sr) : designHalf (kind, curF, gEff, qEff, sr);
-                        coeffsMin = mt ? designMatched (kind, curF, gEff, qEff, sr) : designFull (kind, curF, gEff, qEff, sr);
+                        const float mk = isHighPass (kind) ? 0.0f : mt;
+                        // (both designs are stable, and so is any blend of their coefficients)
+                        coeffs = mk >= 1.0f ? designMatched (kind, curF, 0.5 * gEff, qEff, sr) : designHalf (kind, curF, gEff, qEff, sr);
+                        coeffsMin = mk >= 1.0f ? designMatched (kind, curF, gEff, qEff, sr) : designFull (kind, curF, gEff, qEff, sr);
+                        if (mk > 0.0f && mk < 1.0f)
+                        {
+                            coeffs = blend (coeffs, designMatched (kind, curF, 0.5 * gEff, qEff, sr), mk);
+                            coeffsMin = blend (coeffsMin, designMatched (kind, curF, gEff, qEff, sr), mk);
+                        }
                         dirty = false;
                     }
                     seg.c = coeffs;
@@ -335,6 +347,10 @@ namespace Coherent
     private:
         static constexpr float kMaxE = 4.0f;
         static constexpr double kHpOffHz = 10.0;
+        static Coeffs blend (const Coeffs& a, const Coeffs& b, double t)
+        {
+            return { a.b0 + t * (b.b0 - a.b0), a.b1 + t * (b.b1 - a.b1), a.b2 + t * (b.b2 - a.b2), a.a1 + t * (b.a1 - a.a1), a.a2 + t * (b.a2 - a.a2) };
+        }
         static bool ne (double a, double b) { return a < b || a > b; }   // Q x 10^4 at the ends of the sweep
 
         double sr = 48000.0;
@@ -343,7 +359,8 @@ namespace Coherent
         int numSegs = 0;
         double aGlide = 0.98;
         float dE = 0.1f, dEn = 0.03f, dM = 0.03f;
-        double curF = 1000.0, curQ = 0.7, curG = 0.0, gEff = 0.0;
+        double curF = 1000.0, curQ = 0.7, curG = 0.0, gEff = 0.0, gDyn = 0.0;
+        float mt = 0.0f;      // 0 = RBJ designs, 1 = analog-matched
         float e = 0.0f, en = 0.0f, m = 0.0f, kc = 1.0f, dK = 0.02f;   // kc: phase-locked amount
         bool active = false, snap = true, dirty = true, matched = false;
         Coeffs coeffs, coeffsMin;

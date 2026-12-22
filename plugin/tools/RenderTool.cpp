@@ -23,6 +23,7 @@ int main (int argc, char** argv)
 
     GlowDSP::Params p;
     int block = 512, solo = 0, bsPath = 0, bsBand = -1;
+    juce::String scPath;
     bool explicitMix = false, rematch = false;   // rematch=1: as if the knob was turned in the UI (fast Auto Gain re-match)
     float legacyDryDb = -60.0f, legacyWetDb = 0.0f;   // old dryLevel / wetLevel keys
     // settings before the first at= apply from the start; each at=<seconds> starts a new
@@ -32,6 +33,7 @@ int main (int argc, char** argv)
     {
         const juce::String arg (argv[a]);
         if (arg.startsWith ("at=")) points.push_back ({ arg.substring (3).getDoubleValue(), {} });
+        else if (arg.startsWith ("sc=")) scPath = arg.substring (3);   // sidechain WAV (same rate)
         else points.back().second.push_back (arg);
     }
     auto apply = [&p, &block, &solo, &bsPath, &bsBand, &explicitMix, &legacyDryDb, &legacyWetDb, &rematch] (const juce::String& arg) -> bool
@@ -54,13 +56,20 @@ int main (int argc, char** argv)
         {
             auto& st = key.startsWith ("dry") ? p.dry : p.wet;
             const auto k = key.substring (3);
-            const int b = k.getLastCharacter() - '1';
+            const int b = k.getLastCharacter() - '1', nb = EqSettings::kBands;
+            const auto k2 = k.dropLastCharacters (1);
+            if (k2 == "DR" && b >= 0 && b < nb)      { st.eq.dynRange[b] = v; return true; }    // dynamic EQ: range, threshold, attack, release, ext key
+            if (k2 == "DT" && b >= 0 && b < nb)      { st.eq.dynThresh[b] = v; return true; }
+            if (k2 == "DA" && b >= 0 && b < nb)      { st.eq.dynAttack[b] = v; return true; }
+            if (k2 == "DL" && b >= 0 && b < nb)      { st.eq.dynRelease[b] = v; return true; }
+            if (k2 == "DX" && b >= 0 && b < nb)      { st.eq.dynExt[b] = v > 0.5f; return true; }
+            if (k == "Ext")                          { st.comp.extKey = v > 0.5f; return true; }
             if      (k == "Level")  st.levelDb = v;
             else if (k == "Eq")     st.eq.on = v > 0.5f;
-            else if (k.length() == 2 && k[0] == 'F' && b >= 0 && b < 4) st.eq.freq[b] = v;
-            else if (k.length() == 2 && k[0] == 'G' && b >= 0 && b < 4) st.eq.gain[b] = v;
-            else if (k.length() == 2 && k[0] == 'Q' && b >= 0 && b < 4) st.eq.q[b] = v;
-            else if (k.length() == 2 && k[0] == 'B' && b >= 0 && b < 4) st.eq.bandOn[b] = v > 0.5f;   // band in/out
+            else if (k.length() == 2 && k[0] == 'F' && b >= 0 && b < nb) st.eq.freq[b] = v;
+            else if (k.length() == 2 && k[0] == 'G' && b >= 0 && b < nb) st.eq.gain[b] = v;
+            else if (k.length() == 2 && k[0] == 'Q' && b >= 0 && b < nb) st.eq.q[b] = v;
+            else if (k.length() == 2 && k[0] == 'B' && b >= 0 && b < nb) st.eq.bandOn[b] = v > 0.5f;   // band in/out
             else if (k == "LS")     st.eq.lowShelf = v > 0.5f;
             else if (k == "HS")     st.eq.highShelf = v > 0.5f;
             else if (k == "Comp")   st.comp.on = v > 0.5f;
@@ -141,6 +150,15 @@ int main (int argc, char** argv)
     buf.clear();
     reader->read (&buf, 0, len, 0, true, true);
 
+    juce::AudioBuffer<float> scb;
+    if (scPath.isNotEmpty())
+    {
+        std::unique_ptr<juce::AudioFormatReader> sr (fm.createReaderFor (juce::File::getCurrentWorkingDirectory().getChildFile (scPath)));
+        if (! sr) { std::printf ("cannot read the sidechain file\n"); return 1; }
+        scb.setSize ((int) sr->numChannels, buf.getNumSamples()); scb.clear();
+        sr->read (&scb, 0, juce::jmin ((int) sr->lengthInSamples, scb.getNumSamples()), 0, true, true);
+    }
+
     const double t0 = juce::Time::getMillisecondCounterHiRes();
     size_t nextPoint = 1;
     double drivenSum = 0.0; float drivenMax = 0.0f; int drivenN = 0;
@@ -156,7 +174,8 @@ int main (int argc, char** argv)
         const int n = juce::jmin (block, buf.getNumSamples() - start);
         juce::dsp::AudioBlock<float> b (buf);
         auto sub = b.getSubBlock ((size_t) start, (size_t) n);
-        dsp.process (sub);
+        if (scPath.isNotEmpty()) { const auto k = juce::dsp::AudioBlock<float> (scb).getSubBlock ((size_t) start, (size_t) n); dsp.process (sub, &k); }
+        else dsp.process (sub);
         if (const float d = dsp.takeDrivenness(); d > 0.0f) { drivenSum += d; drivenMax = juce::jmax (drivenMax, d); ++drivenN; }
     }
     if (drivenN > 0)

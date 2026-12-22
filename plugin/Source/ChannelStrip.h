@@ -13,13 +13,21 @@
 //==============================================================================
 struct EqSettings
 {
+    static constexpr int kBands = 8;   // 1-4 always shown; 5-8 are added on the curve
     bool on = false;
-    float freq[4] { 80.0f, 400.0f, 2500.0f, 10000.0f };
-    float gain[4] { 0.0f, 0.0f, 0.0f, 0.0f };
-    float q[4] { 0.7f, 1.0f, 1.0f, 0.7f };
+    float freq[kBands] { 80.0f, 400.0f, 2500.0f, 10000.0f, 150.0f, 800.0f, 5000.0f, 7000.0f };
+    float gain[kBands] {};
+    float q[kBands] { 0.7f, 1.0f, 1.0f, 0.7f, 1.0f, 1.0f, 1.0f, 1.0f };
     bool lowShelf = true;    // band 1: shelf or bell
     bool highShelf = true;   // band 4: shelf or bell
-    bool bandOn[4] { true, true, true, true };   // per-band bypass (double-click a point)
+    bool bandOn[kBands] { true, true, true, true, false, false, false, false };   // per-band bypass (double-click a point)
+    // dynamic EQ: when the band's own region of the key signal goes over the threshold, up to
+    // dynRange dB is added to the band's gain (negative = ducks, positive = expands). 0 = static.
+    float dynRange[kBands] {};
+    float dynThresh[kBands] { -30.0f, -30.0f, -30.0f, -30.0f, -30.0f, -30.0f, -30.0f, -30.0f };   // dBFS peak
+    float dynAttack[kBands] { 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f };                   // ms
+    float dynRelease[kBands] { 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f };   // ms
+    bool dynExt[kBands] {};   // key: this path's own signal, or the external sidechain
     int voice = 0;           // EqVoice: CLASSIC (up to v0.1.x), OPEN, PUNCH, PASSIVE
 };
 
@@ -29,7 +37,7 @@ namespace EqVoice
 {
     enum Voice { classic = 0, open, punch, passive, count };
     inline constexpr const char* names[count] { "CLASSIC", "OPEN", "PUNCH", "PASSIVE" };
-    static constexpr int kStages = 5;   // the 4 bands + PASSIVE's low-end companion
+    static constexpr int kCompanion = EqSettings::kBands, kStages = kCompanion + 1;   // the bands + PASSIVE's low-end companion
 
     struct Band { bool on = false; float freq = 1000.0f, gain = 0.0f, q = 1.0f; };
 
@@ -42,10 +50,10 @@ namespace EqVoice
         return q * juce::jlimit (0.3f, 3.0f, (A - 1.0f / A) / ref);
     }
 
-    // what stage i (0..3 = the bands, 4 = the companion) runs for these settings
+    // what stage i (0..7 = the bands, 8 = the companion) runs for these settings
     inline Band resolve (const EqSettings& s, int i)
     {
-        if (i < 4)
+        if (i < EqSettings::kBands)
         {
             Band b { s.bandOn[i], s.freq[i], s.gain[i], s.q[i] };
             const bool shelf = (i == 0 && s.lowShelf) || (i == 3 && s.highShelf);
@@ -56,7 +64,7 @@ namespace EqVoice
                 b.q *= shelf ? 0.75f : 0.6f;
                 if (i == 0 && shelf && b.gain > 0.0f)
                 {
-                    b.gain -= resolve (s, 4).gain;
+                    b.gain -= resolve (s, kCompanion).gain;
                     b.freq = juce::jmin (20000.0f, b.freq * 1.7f);   // so the knob frequency is well inside the boost
                 }
             }
@@ -85,11 +93,65 @@ public:
     {
         sr = sampleRate;
         for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (b, true, true));
+        for (auto& d : dyn) { d.seg.assign ((size_t) (maxBlock / Coherent::Stage::kSeg + 2), 0.0f); }
         reset();
     }
 
-    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); }
+    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); for (auto& d : dyn) d.reset(); }
     void snap() { for (auto& st : stages) st.snapNext(); }
+
+    // Dynamic EQ: works out every band's extra gain for this block, one value per 32 samples.
+    // Call before plan(). own = this path's signal, ext = the sidechain (nullptr = not connected).
+    void detect (const EqSettings& s, bool allowed, const juce::dsp::AudioBlock<float>& own, const juce::dsp::AudioBlock<float>* ext)
+    {
+        const int n = (int) own.getNumSamples();
+        constexpr int kSeg = Coherent::Stage::kSeg;
+        const float aFall = std::exp (-1.0f / (0.010f * (float) sr));   // peak hold, ~10 ms fall (same as the comp)
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            auto& d = dyn[(size_t) b];
+            const float range = s.on && allowed && s.bandOn[b] ? s.dynRange[b] : 0.0f;
+            const bool wanted = std::abs (range) >= 0.05f;
+            d.live = wanted || std::abs (d.now) > 0.01f;
+            if (! d.live) { if (std::abs (d.now) > 0.0f || d.env > 0.0f) d.reset(); d.meter.store (0.0f); continue; }
+
+            const auto* key = s.dynExt[b] ? ext : &own;
+            // listen to what the band works on: around a bell, below a low shelf, above a high shelf
+            const double f = juce::jlimit (20.0, 0.45 * sr, (double) s.freq[b]);
+            if (std::abs (f - d.f) > 0.01 || std::abs (s.q[b] - d.q) > 1.0e-3f || d.kind != kindFor (b, s.lowShelf, s.highShelf))
+            {
+                d.f = f; d.q = s.q[b]; d.kind = kindFor (b, s.lowShelf, s.highShelf);
+                for (auto& bq : d.bp)
+                {
+                    if (d.kind == Coherent::Kind::lowShelf)       bq.setLowPass (f, 0.70710678, sr);
+                    else if (d.kind == Coherent::Kind::highShelf) bq.setHighPass (f, 0.70710678, sr);
+                    else                                          bq.setBandPass (f, juce::jlimit (0.3, 4.0, (double) d.q), sr);
+                }
+            }
+            const int nch = key != nullptr ? juce::jmin (2, (int) key->getNumChannels()) : 0;
+            for (int g = 0, i = 0; i < n; ++g)
+            {
+                const int start = i;
+                for (const int end = juce::jmin (n, i + kSeg); i < end; ++i)
+                {
+                    float x = 0.0f;
+                    for (int c = 0; c < nch; ++c) x = juce::jmax (x, (float) std::abs (d.bp[(size_t) c].process ((double) key->getSample (c, i))));
+                    d.env = x > d.env ? x : d.env * aFall;
+                }
+                // eases in: 1 dB per dB just over the threshold, closing in on the full range
+                const float over = juce::Decibels::gainToDecibels (d.env, -120.0f) - s.dynThresh[b], R = std::abs (range);
+                const float want = wanted && over > 0.0f ? std::copysign (R * (1.0f - std::exp (-over / juce::jmax (0.05f, R))), range) : 0.0f;
+                // Attack / Release act on the gain itself, so the times are what the knobs say
+                const float ms = std::abs (want) > std::abs (d.now) ? juce::jmax (0.7f, s.dynAttack[b]) : juce::jmax (5.0f, s.dynRelease[b]);
+                const float a = std::exp (-(float) (i - start) / (ms * 0.001f * (float) sr));
+                d.now = a * d.now + (1.0f - a) * want;
+                d.seg[(size_t) g] = d.now;
+            }
+            d.meter.store (d.now);
+        }
+    }
+
+    float dynGainDb (int b) const { return dyn[(size_t) b].meter.load(); }   // UI: what the dynamics are adding right now
 
     // Once per block, before either path is processed. 'allowed' = this path is audible.
     // coherent: phase-lock to the other path (it's audible); otherwise ordinary EQ curves
@@ -107,7 +169,8 @@ public:
             }
             st.setMatched (s.voice != EqVoice::classic);
             const auto r = EqVoice::resolve (s, b);
-            st.plan (s.on && allowed && r.on, r.freq, r.gain, r.q, n, coherent);
+            const bool live = b < EqSettings::kBands && dyn[(size_t) b].live;
+            st.plan (s.on && allowed && r.on, r.freq, r.gain, r.q, n, coherent, live ? dyn[(size_t) b].seg.data() : nullptr);
         }
     }
 
@@ -152,10 +215,23 @@ public:
 private:
     static Coherent::Kind kindFor (int b, bool lowShelf, bool highShelf)
     {
-        if (b == 4 || (b == 0 && lowShelf)) return Coherent::Kind::lowShelf;
+        if (b == EqVoice::kCompanion || (b == 0 && lowShelf)) return Coherent::Kind::lowShelf;
         if (b == 3 && highShelf) return Coherent::Kind::highShelf;
         return Coherent::Kind::peak;
     }
+
+    struct Dyn
+    {
+        std::array<Biquad, 2> bp;
+        std::vector<float> seg;      // extra gain per 32-sample segment, dB
+        float env = 0.0f, now = 0.0f, q = -1.0f;
+        double f = -1.0;
+        Coherent::Kind kind = Coherent::Kind::peak;
+        bool live = false;
+        std::atomic<float> meter { 0.0f };
+        void reset() { for (auto& b : bp) b.reset(); env = now = 0.0f; }
+    };
+    std::array<Dyn, EqSettings::kBands> dyn;
 
     double sr = 48000.0;
     std::array<Coherent::Stage, EqVoice::kStages> stages;
@@ -181,6 +257,8 @@ struct CompSettings
     float mix = 100.0f;       // 0..100 %: parallel blend of the uncompressed signal
     bool autoMakeup = false;  // automatic makeup gain from Input + Ratio (Output trims on top)
     int voice = 0;            // CompVoice: CLASSIC (up to v0.1.x) or STRESS
+    bool extKey = false;       // detector listens to the external sidechain. Input then sets the key's level
+                               // (the audio itself stays put) and Auto Makeup stands aside, so it ducks
     bool detectorEmph = false; // detector boosted around 6 kHz: reacts to harsh upper mids
 };
 
@@ -220,7 +298,7 @@ public:
         gComp.assign ((size_t) maxBlock + 1, 1.0f);
         gOut.assign ((size_t) maxBlock + 1, 1.0f);
         gMix.assign ((size_t) maxBlock + 1, 0.0f);
-        smIn.reset (sr, 0.03); smOut.reset (sr, 0.03);
+        smIn.reset (sr, 0.03); smInA.reset (sr, 0.03); smOut.reset (sr, 0.03);
         smMix.reset (sr, 0.02);
         smMix.setCurrentAndTargetValue (0.0f);
         reset();
@@ -243,7 +321,8 @@ public:
 
     // Base rate: detector + gain computer. Fills this block's gain curves and returns true if
     // the comp does anything this block (it fades in/out over 20 ms when switched).
-    bool analyse (const juce::dsp::AudioBlock<float>& block, const CompSettings& s)
+    // key: the external sidechain, or nullptr when it isn't connected
+    bool analyse (const juce::dsp::AudioBlock<float>& block, const CompSettings& s, const juce::dsp::AudioBlock<float>* key)
     {
         smMix.setTargetValue (s.on ? juce::jlimit (0.0f, 1.0f, s.mix * 0.01f) : 0.0f);
         if (! s.on && ! smMix.isSmoothing())
@@ -258,6 +337,7 @@ public:
             // switching on: clean detector, gains straight to their settings, Mix fades in
             active = true;
             smIn.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (s.inputDb));
+            smInA.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (s.extKey ? 0.0f : s.inputDb));
             reset();
             makeupNow = -s.inputDb;   // first guess until it has measured the material
             smOut.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (outputGainDb (s)));
@@ -266,6 +346,9 @@ public:
         const int n = (int) block.getNumSamples();
         const int ch = juce::jmin ((int) block.getNumChannels(), nch);
         smIn.setTargetValue (juce::Decibels::decibelsToGain (s.inputDb));
+        smInA.setTargetValue (juce::Decibels::decibelsToGain (s.extKey ? 0.0f : s.inputDb));
+        const auto* det1 = s.extKey ? key : &block;
+        const int detCh = det1 != nullptr ? juce::jmin ((int) det1->getNumChannels(), kMaxCh) : 0;
         smOut.setTargetValue (juce::Decibels::decibelsToGain (outputGainDb (s)));
 
         const int r = juce::jlimit (0, kNumRatios - 1, s.ratio);
@@ -291,13 +374,13 @@ public:
         double sumIn = 0.0, sumOut = 0.0;   // for auto makeup: level before vs after compression
         for (int i = 0; i < n; ++i)
         {
-            const float gIn = smIn.getNextValue();
+            const float gIn = smIn.getNextValue(), gAudio = smInA.getNextValue();
 
             // stereo-linked detector (peak of all channels, optionally high-passed)
             float det = 0.0f;
-            for (int c = 0; c < ch; ++c)
+            for (int c = 0; c < detCh; ++c)
             {
-                double d = (double) block.getSample (c, i) * gIn;
+                double d = (double) det1->getSample (c, i) * gIn;
                 if (s.detectorHpf) d = stress ? scHpf6[(size_t) c].process (d) : scHpf[(size_t) c].process (d);
                 if (s.detectorEmph) d = scEmph[(size_t) c].process (d);
                 det = juce::jmax (det, (float) std::abs (d));
@@ -333,7 +416,7 @@ public:
                                      : aRel * grDb + (1.0f - aRel) * target;
             if (! opto) { optoFast = grDb; optoMem = 0.0f; }
             minGain = juce::jmin (minGain, grDb);
-            gComp[(size_t) i] = juce::Decibels::decibelsToGain (grDb) * gIn;
+            gComp[(size_t) i] = juce::Decibels::decibelsToGain (grDb) * gAudio;
             for (int c = 0; c < ch; ++c)
             {
                 const double xin = block.getSample (c, i);
@@ -358,7 +441,7 @@ public:
             if (powOut > 1.0e-20)
                 makeupNow = juce::jlimit (-36.0f, 30.0f, (float) (10.0 * std::log10 (powIn / powOut)));
         }
-        meterMakeup.store (s.autoMakeup ? makeupNow : 0.0f);
+        meterMakeup.store (s.autoMakeup && ! s.extKey ? makeupNow : 0.0f);
         return true;
     }
 
@@ -401,7 +484,7 @@ public:
 private:
     float outputGainDb (const CompSettings& s) const
     {
-        return s.outputDb + (s.autoMakeup ? makeupNow : 0.0f);
+        return s.outputDb + (s.autoMakeup && ! s.extKey ? makeupNow : 0.0f);
     }
 
     // static curve (soft knee): gain change in dB (<= 0) for a detector level in dB
@@ -447,7 +530,7 @@ private:
     int nch = 2, factor = 4;
     std::array<Biquad, kMaxCh> scHpf, scHpf6, scEmph, dcBlock;
     std::vector<float> gComp, gOut, gMix;
-    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smIn { 1.0f }, smOut { 1.0f };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smIn { 1.0f }, smInA { 1.0f }, smOut { 1.0f };
     juce::SmoothedValue<float> smMix;
     float optoFast = 0.0f, optoMem = 0.0f;   // STRESS 10:1: the cell's fast part and its memory
     float grDb = 0.0f, env = 0.0f, lastComp = 1.0f, lastOut = 1.0f, lastMix = 0.0f;
@@ -456,6 +539,33 @@ private:
     std::atomic<float> meterMakeup { 0.0f };
     bool active = false;
     std::atomic<float> meterGr { 0.0f };
+};
+
+//==============================================================================
+// Mono feed for the analyser: audio thread writes, UI thread reads. Off (free) unless a panel is open.
+class SpectrumTap
+{
+public:
+    void setOn (bool b) { on.store (b); }
+    void push (const juce::dsp::AudioBlock<float>& b) noexcept
+    {
+        if (! on.load()) return;
+        const int nch = juce::jmin (2, (int) b.getNumChannels());
+        const auto w = fifo.write (juce::jmin ((int) b.getNumSamples(), fifo.getFreeSpace()));
+        int i = 0;
+        w.forEach ([&] (int k)
+        {
+            float v = 0.0f;
+            for (int c = 0; c < nch; ++c) v += b.getSample (c, i);
+            buf[(size_t) k] = v / (float) juce::jmax (1, nch); ++i;
+        });
+    }
+    template <typename Fn> void pull (Fn&& fn) { const auto r = fifo.read (fifo.getNumReady()); r.forEach ([&] (int k) { fn (buf[(size_t) k]); }); }
+private:
+    static constexpr int N = 32768;
+    juce::AbstractFifo fifo { N };
+    std::array<float, N> buf {};
+    std::atomic<bool> on { false };
 };
 
 //==============================================================================
@@ -500,11 +610,18 @@ public:
     // Is this path audible (fader up, or still fading)? Its EQ only engages while it is.
     bool isActive (const Settings& s) const { return s.levelDb > kOffDb || ! isMutedSteady(); }
 
-    // Step 1, once per block for BOTH strips before either is processed: the EQ plans.
-    void planEq (const Settings& s, bool allowed, int n, bool coherent) { eq.plan (s.eq, allowed, n, coherent); }
+    // Step 1, once per block for BOTH strips before either is processed: the EQ plans
+    // (block = what this path is about to process, for the dynamic bands; sc = the sidechain).
+    void planEq (const Settings& s, bool allowed, const juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sc, bool coherent)
+    {
+        eq.detect (s.eq, allowed, block, sc);
+        eq.plan (s.eq, allowed, (int) block.getNumSamples(), coherent);
+    }
+    SpectrumTap tapPre, tapPost;
+    float dynGainDb (int b) const { return eq.dynGainDb (b); }
 
     // Step 2: the audio. 'other' is the opposite path's strip (for its EQ all-passes).
-    void process (juce::dsp::AudioBlock<float>& block, const Settings& s, ChannelStrip& other)
+    void process (juce::dsp::AudioBlock<float>& block, const Settings& s, ChannelStrip& other, const juce::dsp::AudioBlock<float>* sc)
     {
         const float target = s.levelDb <= kOffDb ? 0.0f : juce::Decibels::decibelsToGain (s.levelDb);
         smLevel.setTargetValue (target);
@@ -528,13 +645,15 @@ public:
         if (s.compFirst != compFirst && swapGain <= 0.0f) compFirst = s.compFirst;
         const bool swapping = s.compFirst != compFirst || swapGain < 1.0f;
 
+        tapPre.push (block);
         other.eq.allpassOnOtherPath (block);   // phase-match the other path's EQ
         if (! compFirst) eq.process (block);
-        const bool compOn = comp.analyse (block, s.comp);
+        const bool compOn = comp.analyse (block, s.comp, sc);
         auto up = os->processSamplesUp (block);
         if (compOn) comp.process (up, s.comp);
         os->processSamplesDown (block);
         if (compFirst) eq.process (block);
+        tapPost.push (block);
 
         const int n = (int) block.getNumSamples();
         smAudible.setTargetValue (s.audible ? 1.0f : 0.0f);

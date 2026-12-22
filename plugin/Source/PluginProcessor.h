@@ -64,6 +64,11 @@ public:
     float wetGainReductionDb() const { return dsp.wetGainReductionDb(); }
     float dryMakeupDb() const { return dsp.dryMakeupDb(); }
     float wetMakeupDb() const { return dsp.wetMakeupDb(); }
+    // analyser + dynamic EQ readouts
+    ChannelStrip& strip (bool wet) { return dsp.strip (wet); }
+    SpectrumTap& sidechainTap() { return dsp.tapSc; }
+    bool hasSidechain() const { return dsp.hasSidechain(); }
+    bool showAnalyser = true;   // message thread; remembered while the plug-in is loaded
     float autoGainDb() const { return dsp.getAutoGainDb(); }
     float takeDrivenness() { return dsp.takeDrivenness(); }
     float modulatedDrive() const { return dsp.getModulatedDrive(); }
@@ -90,7 +95,9 @@ private:
     struct StripParams
     {
         std::atomic<float>* eqOn = nullptr;
-        std::atomic<float>* f[4] {}, * g[4] {}, * q[4] {}, * bandOn[4] {};
+        std::atomic<float>* f[EqSettings::kBands] {}, * g[EqSettings::kBands] {}, * q[EqSettings::kBands] {}, * bandOn[EqSettings::kBands] {};
+        std::atomic<float>* dR[EqSettings::kBands] {}, * dT[EqSettings::kBands] {}, * dA[EqSettings::kBands] {}, * dRel[EqSettings::kBands] {}, * dX[EqSettings::kBands] {};
+        std::atomic<float>* compExt = nullptr;
         std::atomic<float>* lowShelf = nullptr, * highShelf = nullptr;
         std::atomic<float>* compOn = nullptr, * in = nullptr, * atk = nullptr, * rel = nullptr;
         std::atomic<float>* ratio = nullptr, * out = nullptr, * colour = nullptr, * hpf = nullptr, * mix = nullptr;

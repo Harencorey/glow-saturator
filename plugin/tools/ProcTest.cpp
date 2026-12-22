@@ -55,6 +55,33 @@ int main()
         ok &= diff <= 0.0f;
         p.releaseResources();
     }
+    {   // external sidechain: a kick on the sidechain ducks a steady tone; with nothing routed, nothing happens
+        auto run = [] (bool connect, bool kick, int block)
+        {
+            GlowProcessor p;
+            if (connect) p.enableAllBuses();
+            p.setRateAndBufferSizeDetails (48000.0, block);
+            p.prepareToPlay (48000.0, block);
+            auto set = [&p] (const char* id, float v) { auto* rp = p.apvts.getParameter (id); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); };
+            set ("autoGain", 0); set ("wetCompOn", 1); set ("wetCompExt", 1); set ("wetCompInput", 6);
+            juce::AudioBuffer<float> b (p.getTotalNumInputChannels(), block); juce::MidiBuffer m; double ph = 0.0; float last = 0.0f;
+            for (int k = 0; k < 48000 / block; ++k)
+            {
+                for (int i = 0; i < block; ++i, ph += 200.0 / 48000.0)
+                {
+                    const float v = 0.1f * (float) std::sin (juce::MathConstants<double>::twoPi * ph);
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                    if (connect) for (int c = 2; c < 4; ++c) b.setSample (c, i, kick ? 8.0f * v : 0.0f);
+                }
+                p.processBlock (b, m); last = b.getRMSLevel (0, 0, block);
+            }
+            return juce::Decibels::gainToDecibels (last);
+        };
+        const float off = run (false, false, 480), idle = run (true, false, 480), hit = run (true, true, 480);
+        const bool good = std::abs (off - idle) < 0.01f && hit < idle - 6.0f;
+        std::printf ("sidechain: unrouted %.2f dB, silent key %.2f dB, loud key %.2f dB  %s\n", off, idle, hit, good ? "OK" : "FAIL");
+        ok &= good;
+    }
     // ---- presets ----
     {
         auto check = [&ok] (bool c, const char* what) { std::printf ("  %-62s %s\n", what, c ? "OK" : "FAIL"); ok &= c; };

@@ -118,7 +118,7 @@ private:
     };
     PathMods dryMods, wetMods;
     void setupPath (PathMods&, const juce::String& prefix);
-    int drawerH() const { return panel != nullptr && panelKind == ModuleIcon::Kind::eq ? 372 : 300; }   // EQ: room for a big curve
+    int drawerH() const { return panel != nullptr && panelKind == ModuleIcon::Kind::eq ? 412 : 300; }   // EQ: room for a big curve
     // input / output meters (bottom strip)
     StereoMeter inMeter { "IN" }, outMeter { "OUT", true };
     // bottom strip

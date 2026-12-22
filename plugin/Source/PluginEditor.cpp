@@ -536,11 +536,16 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
 
     const String name = prefix == "dry" ? "DRY" : "WET";
     if (kind == ModuleIcon::Kind::eq)
-        panel = std::make_unique<EqPanel> (proc.apvts, prefix, name);
+        panel = std::make_unique<EqPanel> (proc.apvts, prefix, name, EqPanel::Live {
+                     &proc.strip (prefix == "wet").tapPre, &proc.strip (prefix == "wet").tapPost, &proc.sidechainTap(),
+                     proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0,
+                     [this, prefix] (int b) { return proc.strip (prefix == "wet").dynGainDb (b); },
+                     [this] { return proc.hasSidechain(); }, &proc.showAnalyser });
     else
         panel = std::make_unique<CompPanel> (proc.apvts, prefix, name, [this, prefix]
                      { return prefix == "dry" ? proc.dryGainReductionDb() : proc.wetGainReductionDb(); },
-                     [this, prefix] { return prefix == "dry" ? proc.dryMakeupDb() : proc.wetMakeupDb(); });
+                     [this, prefix] { return prefix == "dry" ? proc.dryMakeupDb() : proc.wetMakeupDb(); },
+                     [this] { return proc.hasSidechain(); });
     panelPrefix = prefix;
     panelKind = kind;
     if (kind == ModuleIcon::Kind::eq)
