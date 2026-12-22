@@ -198,6 +198,20 @@ public:
     void resetMain() { for (auto& m : main) m.reset(); }
     void resetAllpass() { for (auto& a : comp) a.reset(); }
 
+    // One band's own response at n frequencies, added to out[] (band 1 includes PASSIVE's companion).
+    static void addBandResponse (const EqSettings& s, int band, const double* f, float* out, int n, double sampleRate = 48000.0)
+    {
+        for (int i : { band, band == 0 ? EqVoice::kCompanion : -1 })
+        {
+            if (i < 0) continue;
+            const auto r = EqVoice::resolve (s, i);
+            if (! r.on || std::abs (r.gain) < 0.01f) continue;
+            const auto c = Coherent::Stage::prototypeFor (kindFor (i, s.lowShelf, s.highShelf), r.freq, r.gain, juce::jmax (0.1f, r.q),
+                                                          sampleRate, s.voice != EqVoice::classic);
+            for (int k = 0; k < n; ++k) out[k] += (float) Coherent::magDb (c, f[k], sampleRate);
+        }
+    }
+
     // Magnitude response in dB at frequency f (for drawing the curve in the UI).
     static float responseDb (const EqSettings& s, double f, double sampleRate = 48000.0)
     {

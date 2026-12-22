@@ -11,7 +11,7 @@ int main (int argc, char** argv)
     p.setRateAndBufferSizeDetails (48000.0, 512);
     p.prepareToPlay (48000.0, 512);
     auto set = [&p] (const char* id, float v) { auto* rp = p.apvts.getParameter (id); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); };
-    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 1); set ("wetEqLowShelf", 0); set ("wetEqFreq1", 60); set ("wetEqDynRange1", -9); set ("wetEqDynExt1", 1); set ("wetEqGain4", 4); set ("wetEqGain3", -3);
+    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 1); set ("wetEqLowShelf", 0); set ("wetEqFreq1", 60); set ("wetEqDynRange1", -9); set ("wetEqDynExt1", 1); set ("wetEqGain4", 4); set ("wetEqGain3", 5); set ("wetEqDynRange3", -8); set ("wetEqDynThresh3", -45); set ("wetEqQ3", 1.4f);
     set ("wetEqBand5On", 1); set ("wetEqFreq5", 220); set ("wetEqGain5", -4); set ("wetCompExt", 1); set ("wetCompOn", 1);
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     auto* glow = dynamic_cast<GlowEditor*> (ed.get());
@@ -37,6 +37,7 @@ int main (int argc, char** argv)
         juce::FileOutputStream os (f); juce::PNGImageFormat().writeImageToStream (img, os);
     };
     shot ("ui_main.png");
+    if (argc > 2) { set ("wetEqLowShelf", 1); for (auto* id : { "wetEqGain1", "wetEqGain3", "wetEqGain4", "wetEqGain5", "wetEqDynRange1", "wetEqBand5On" }) set (id, 0); }   // empty EQ
     glow->togglePanel ("wet", ModuleIcon::Kind::eq);   shot ("ui_eq.png");
     glow->togglePanel ("wet", ModuleIcon::Kind::comp); shot ("ui_comp.png");
     return 0;

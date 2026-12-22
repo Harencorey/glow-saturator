@@ -1,6 +1,7 @@
 // Drives the real GlowProcessor (as a host would) to check timing: an impulse must come out
 // at the reported latency both when processing and when bypassed, including across a toggle.
 #include "PluginProcessor.h"
+#include "ModulePanels.h"
 
 static int impulsePosition (const juce::AudioBuffer<float>& b, int ch)
 {
@@ -80,6 +81,26 @@ int main()
         const float off = run (false, false, 480), idle = run (true, false, 480), hit = run (true, true, 480);
         const bool good = std::abs (off - idle) < 0.01f && hit < idle - 6.0f;
         std::printf ("sidechain: unrouted %.2f dB, silent key %.2f dB, loud key %.2f dB  %s\n", off, idle, hit, good ? "OK" : "FAIL");
+        ok &= good;
+    }
+    {   // the EQ window: adding, selecting and removing points
+        GlowProcessor p;
+        EqCurve c (p.apvts, "wet");
+        c.clean = true; c.setSize (1000, 400);
+        int picked = -99; c.onSelect = [&picked] (int b) { picked = b; };
+        auto count = [&c] { const auto e = c.read(); int n = 0; for (int b = 0; b < EqSettings::kBands; ++b) n += EqCurve::working (e, b); return n; };
+        bool good = count() == 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const juce::Point<float> pos (80.0f + 110.0f * (float) i, 120.0f);
+            c.addBand (pos); c.refresh();
+            good = good && count() == i + 1 && c.pointOf (picked).getDistanceFrom (pos) < 1.5f;   // lands where it was clicked
+        }
+        picked = -99; c.addBand ({ 500.0f, 300.0f });
+        good = good && picked == -99 && count() == 8;   // full: nothing happens
+        for (int b = 0; b < 8; ++b) c.removeBand (b);
+        good = good && count() == 0 && picked == -1;
+        std::printf ("EQ window: 8 points added where clicked, a 9th ignored, all removed  %s\n", good ? "OK" : "FAIL");
         ok &= good;
     }
     // ---- presets ----

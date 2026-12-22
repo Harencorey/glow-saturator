@@ -341,6 +341,12 @@ namespace Coherent
             return magDb (designHalf (k, fc, gainDb, q, sr), freq, sr);
         }
 
+        // the same, for drawing many points of one filter: design once, then magDb() per point
+        static Coeffs prototypeFor (Kind k, double fc, double gainDb, double q, double sr, bool matched)
+        {
+            return matched ? designMatched (k, fc, 0.5 * gainDb, q, sr) : designHalf (k, fc, gainDb, q, sr);
+        }
+
         int segments() const { return numSegs; }
         const Seg& seg (int s) const { return segs[(size_t) s]; }
 

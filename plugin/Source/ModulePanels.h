@@ -324,6 +324,22 @@ public:
     std::function<void (int)> onSelect;          // a band was clicked (or added)
     std::function<float (int)> dynNow;           // live dynamic gain of a band, dB
     int selected = -1;                           // drawn with a ring
+    bool clean = false;                          // the EQ drawer: big graph, a colour per band (the pre-sat EQ keeps its look)
+
+    static juce::Colour bandColour (int b)
+    {
+        static const juce::Colour c[] { juce::Colour (0xfff3a23c), juce::Colour (0xffe8705a), juce::Colour (0xff6fc3b0), juce::Colour (0xffd9c25a),
+                                        juce::Colour (0xffb48be0), juce::Colour (0xff7fb2e5), juce::Colour (0xff9ac46a), juce::Colour (0xffe58bb0) };
+        return c[(size_t) juce::jlimit (0, 7, b)];
+    }
+    static bool working (const EqSettings& e, int b) { return exists (e, b) && (b >= 4 || std::abs (e.gain[b]) > 0.05f || std::abs (e.dynRange[b]) > 0.05f); }
+    juce::Point<float> pointOf (int b, bool withRange = false) const   // withRange: as far as its dynamics can take it
+    {
+        const auto e = read();
+        const auto r = getLocalBounds().toFloat();
+        return { r.getX() + r.getWidth() * std::log (e.freq[b] / 20.0f) / std::log (1000.0f),
+                 r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.0f, 1.0f, (e.gain[b] + (withRange ? e.dynRange[b] : 0.0f)) / 20.0f) };
+    }
 
     void setAnalyser (SpectrumTap* before, SpectrumTap* after, SpectrumTap* sidechain, double sr)
     {
@@ -341,13 +357,14 @@ public:
     // Double-click an empty spot: a new band there (the next free one of 5-8)
     void addBand (juce::Point<float> pos)
     {
-        for (int b : bands)
+        for (int b : { 1, 2, 4, 5, 6, 7, 0, 3 })   // plain bells first; the two that can be shelves last
         {
-            if (b < 4 || exists (read(), b)) continue;
+            if (! clean || working (read(), b)) continue;
             const auto r = getLocalBounds().toFloat();
             const float f = 20.0f * std::pow (1000.0f, (pos.x - r.getX()) / r.getWidth());
             const float g = juce::jlimit (-18.0f, 18.0f, (r.getCentreY() - pos.y) / (r.getHeight() * 0.45f) * 20.0f);
             gesture (freqParam[b], f); gesture (gainParam[b], g); gesture (qParam[b], 1.0f); gesture (bandOnParam[b], 1.0f);
+            if (b == 0 || b == 3) gesture (state.getParameter (p + (b == 0 ? "EqLowShelf" : "EqHighShelf")), 0.0f);
             if (onParam != nullptr) gesture (onParam, 1.0f);
             if (onSelect) onSelect (b);
             return;
@@ -357,7 +374,8 @@ public:
     {
         gesture (gainParam[b], 0.0f);
         if (rangeParam[b] != nullptr) gesture (rangeParam[b], 0.0f);
-        if (b >= 4) { gesture (bandOnParam[b], 0.0f); if (onSelect) onSelect (0); }
+        if (b >= 4) { gesture (bandOnParam[b], 0.0f); }
+        if (onSelect) onSelect (-1);
     }
     static void gesture (juce::RangedAudioParameter* prm, float v)
     {
@@ -369,7 +387,7 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragBand = hitBand (e.position);
-        if (dragBand < 0) return;
+        if (dragBand < 0) { if (clean && onSelect) onSelect (-1); return; }
         if (e.mods.isPopupMenu())   // right-click: 5-8 go away, 1-4 go flat
         {
             if (dragBand != kHp) removeBand (dragBand);
@@ -540,6 +558,7 @@ public:
 
     void paint (juce::Graphics& g) override
     {
+        if (clean) { paintClean (g); return; }
         auto r = getLocalBounds().toFloat();
         g.setColour (juce::Colours::black.withAlpha (0.35f));
         g.fillRoundedRectangle (r, 6.0f);
@@ -796,6 +815,133 @@ public:
     }
 
 private:
+    void paintClean (juce::Graphics& g) const
+    {
+        using L = GlowLookAndFeel;
+        const auto r = getLocalBounds().toFloat();
+        auto xOf = [&r] (double f) { return r.getX() + r.getWidth() * (float) (std::log (f / 20.0) / std::log (1000.0)); };
+        auto yOf = [&r] (float db) { return r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.1f, 1.1f, db / 20.0f); };
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff15130f), 0.0f, r.getY(), juce::Colour (0xff0b0a09), 0.0f, r.getBottom(), false));
+        g.fillRoundedRectangle (r, 6.0f);
+
+        // quiet grid; labels only along the bottom and the right edge
+        for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.035f));
+            g.drawVerticalLine ((int) xOf (f), r.getY(), r.getBottom());
+        }
+        for (float db : { -12.0f, -6.0f, 6.0f, 12.0f }) g.drawHorizontalLine ((int) yOf (db), r.getX(), r.getRight());
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.drawHorizontalLine ((int) yOf (0.0f), r.getX(), r.getRight());
+
+        g.setOpacity (1.0f);
+        paintAnalyser (g, r);
+
+        g.setFont (juce::FontOptions (10.0f));
+        g.setColour (L::textDim.withAlpha (0.75f));
+        for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+            g.drawText (f >= 1000.0 ? juce::String ((int) (f / 1000.0)) + "k" : juce::String ((int) f), juce::Rectangle<float> (xOf (f) - 20.0f, r.getBottom() - 16.0f, 40.0f, 12.0f), juce::Justification::centred);
+        for (int db : { -12, -6, 0, 6, 12 })
+            g.drawText ((db > 0 ? "+" : "") + juce::String (db), juce::Rectangle<float> (r.getRight() - 34.0f, yOf ((float) db) - 14.0f, 28.0f, 12.0f), juce::Justification::centredRight);
+
+        // every band's own shape, then the sum
+        constexpr int N = 241;
+        std::array<double, N> f;
+        for (int i = 0; i < N; ++i) f[(size_t) i] = 20.0 * std::pow (1000.0, (double) i / (N - 1));
+        using Curve = std::array<float, N>;
+        auto lineOf = [&] (const Curve& c, bool start, juce::Path& path, bool backwards = false)
+        {
+            for (int k = 0; k < N; ++k)
+            {
+                const int i = backwards ? N - 1 - k : k;
+                const juce::Point<float> pt (xOf (f[(size_t) i]), yOf (c[(size_t) i]));
+                if (k == 0 && start) path.startNewSubPath (pt); else path.lineTo (pt);
+            }
+        };
+        const Curve flat {};
+        Curve total {}, livec {};
+        bool moving = false;
+        const bool solo = soloing && dragBand >= 0;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            if (! exists (shown, b) || ! shown.bandOn[b]) continue;
+            Curve c {}, e {}, now {};
+            FourBandEQ::addBandResponse (shown, b, f.data(), c.data(), N, sampleRate);
+            EqSettings t = shown;
+            const bool dyn = std::abs (shown.dynRange[b]) > 0.05f;
+            if (dyn) { t.gain[b] = shown.gain[b] + shown.dynRange[b]; FourBandEQ::addBandResponse (t, b, f.data(), e.data(), N, sampleRate); }
+            if (std::abs (shownDyn[b]) > 0.05f)
+            {
+                moving = true;
+                t.gain[b] = shown.gain[b] + shownDyn[b];
+                FourBandEQ::addBandResponse (t, b, f.data(), now.data(), N, sampleRate);
+            }
+            else now = c;
+            for (int i = 0; i < N; ++i) { total[(size_t) i] += c[(size_t) i]; livec[(size_t) i] += now[(size_t) i]; }
+            if (! working (shown, b)) continue;
+
+            const bool hot = b == selected || b == hover || b == dragBand;
+            const float dim = ! shown.on ? 0.3f : solo && b != dragBand ? 0.25f : 1.0f;
+            const auto col = bandColour (b);
+            juce::Path area;   // from flat to the band's curve
+            lineOf (c, true, area); lineOf (flat, false, area, true); area.closeSubPath();
+            g.setColour (col.withAlpha ((hot ? 0.24f : 0.11f) * dim));
+            g.fillPath (area);
+            if (dyn)   // where the dynamics can take it: a stronger band between the two extremes
+            {
+                juce::Path reach;
+                lineOf (c, true, reach); lineOf (e, false, reach, true); reach.closeSubPath();
+                g.setColour (col.withAlpha ((hot ? 0.42f : 0.26f) * dim));
+                g.fillPath (reach);
+            }
+            juce::Path edge;
+            lineOf (dyn ? e : c, true, edge);
+            g.setColour (col.withAlpha ((hot ? 0.8f : 0.4f) * dim));
+            g.strokePath (edge, juce::PathStrokeType (1.0f));
+        }
+        juce::Path sum;
+        lineOf (moving ? livec : total, true, sum);
+        g.setColour (L::text.withAlpha (shown.on ? 0.12f : 0.04f));
+        g.strokePath (sum, juce::PathStrokeType (5.0f));
+        g.setColour (shown.on ? L::text : L::textDim.withAlpha (0.6f));
+        g.strokePath (sum, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved));
+
+        // points: small dots, no numbers. A band that isn't doing anything yet is only a hint.
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            if (! exists (shown, b)) continue;
+            const bool hot = b == hover || b == dragBand, sel = b == selected, idle = ! working (shown, b) && ! hot && ! sel;
+            const juce::Point<float> pt (xOf (shown.freq[b]), yOf (shown.gain[b]));
+            const auto col = bandColour (b).withMultipliedAlpha (shown.on ? 1.0f : 0.5f);
+            const float rad = idle ? 3.5f : hot || sel ? 7.0f : 5.5f;
+            const auto dot = juce::Rectangle<float> (2.0f * rad, 2.0f * rad).withCentre (pt);
+            if (idle) { g.setColour (L::textDim.withAlpha (0.55f)); g.fillEllipse (dot); continue; }
+            if (sel || hot) { g.setColour (L::text.withAlpha (sel ? 0.95f : 0.5f)); g.drawEllipse (dot.expanded (3.0f), 1.6f); }
+            if (shown.bandOn[b]) { g.setColour (col); g.fillEllipse (dot); }
+            else { g.setColour (L::bg); g.fillEllipse (dot); g.setColour (L::textDim); g.drawEllipse (dot.reduced (0.7f), 1.4f); }
+            if (std::abs (shownDyn[b]) > 0.05f)   // where it is right now
+            {
+                g.setColour (col.brighter (0.5f));
+                g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ pt.x, yOf (shown.gain[b] + shownDyn[b]) }));
+            }
+            if (hot)
+            {
+                const auto txt = (shown.freq[b] >= 1000.0f ? juce::String (shown.freq[b] / 1000.0f, 2) + " kHz" : juce::String ((int) shown.freq[b]) + " Hz")
+                                 + "   " + (shown.gain[b] > 0.05f ? "+" : "") + juce::String (shown.gain[b], 1) + " dB" + (solo && b == dragBand ? "   SOLO" : "");
+                const auto box = juce::Rectangle<float> (pt.x - 62.0f, pt.y - 32.0f, 124.0f, 17.0f).constrainedWithin (r.reduced (3.0f));
+                g.setColour (juce::Colours::black.withAlpha (0.75f)); g.fillRoundedRectangle (box, 4.0f);
+                g.setColour (L::text); g.setFont (juce::FontOptions (10.5f)); g.drawText (txt, box, juce::Justification::centred);
+            }
+        }
+        bool any = false;
+        for (int b = 0; b < EqSettings::kBands; ++b) any = any || working (shown, b);
+        if (! any && selected < 0)
+        {
+            g.setColour (L::textDim.withAlpha (0.8f)); g.setFont (juce::FontOptions (12.5f));
+            g.drawText ("Double-click anywhere to add a band", r.withTrimmedTop (r.getHeight() * 0.62f).withHeight (20.0f), juce::Justification::centred);
+        }
+    }
+
     // One averaged spectrum: 4096-point FFT, falls back slowly so it reads like a meter
     struct Spectrum
     {
@@ -963,46 +1109,49 @@ public:
         addAndMakeVisible (voice);
         headerExtra = &voice;
         headerExtraW = 344;
+        curve.clean = true;
         addAndMakeVisible (curve);
         curve.setTooltip ("Double-click an empty spot: add a band (up to 8). Drag a point: frequency and gain. Cmd-drag or scroll: Q. Option-drag: frequency only. "
                           "Hold Shift while dragging: solo that band. Double-click a point: bypass it. Option-double-click: gain to 0. Right-click a point: remove it.");
         curve.onSelect = [this] (int b) { select (b); };
         curve.dynNow = live.dynGain;
-        for (int b = 0; b < EqSettings::kBands; ++b)
-        {
-            auto* btn = bandBtn.add (new juce::TextButton (juce::String (b + 1)));
-            btn->setTooltip ("Edit band " + juce::String (b + 1) + (b < 4 ? "" : ". Dim = not in use yet: clicking it adds the band."));
-            btn->onClick = [this, b]
-            {
-                if (! EqCurve::exists (curve.read(), b)) EqCurve::gesture (state.getParameter (p + "EqBand" + juce::String (b + 1) + "On"), 1.0f);
-                select (b);
-            };
-            addAndMakeVisible (btn);
-        }
-        dynLabel.setText ("DYNAMICS", juce::dontSendNotification);
-        dynLabel.setFont (juce::FontOptions (11.0f, juce::Font::bold));
-        dynLabel.setColour (juce::Label::textColourId, GlowLookAndFeel::textDim);
-        addAndMakeVisible (dynLabel);
+
         analyser.setButtonText ("ANALYSER");
         analyser.setClickingTogglesState (true);
         analyser.setToggleState (*live.showAnalyser, juce::dontSendNotification);
         analyser.setTooltip ("Live spectrum behind the curve. Filled: after the EQ and comp. Thin line: before. Green: the sidechain, when something is routed to it.");
         analyser.onClick = [this] { *live.showAnalyser = analyser.getToggleState(); applyAnalyser(); };
         addAndMakeVisible (analyser);
+
+        addChildComponent (strip);
+        for (auto* b : { &prev, &next, &dynamic, &remove }) strip.addAndMakeVisible (b);
+        prev.setTooltip ("Previous band"); next.setTooltip ("Next band");
+        prev.onClick = [this] { step (-1); }; next.onClick = [this] { step (1); };
+        remove.setTooltip ("Remove this band");
+        remove.onClick = [this] { if (sel >= 0) curve.removeBand (sel); };
+        dynamic.setTooltip ("Make this band dynamic: it moves only when that part of the sound gets loud. Opens Range, Threshold, Attack and Release.");
+        dynamic.onClick = [this]
+        {
+            if (sel < 0) return;
+            auto* rp = state.getParameter (p + "EqDynRange" + juce::String (sel + 1));
+            if (isDynamic()) { lastRange[sel] = rp->convertFrom0to1 (rp->getValue()); EqCurve::gesture (rp, 0.0f); }
+            else EqCurve::gesture (rp, lastRange[sel]);
+            layoutStrip();
+        };
         applyAnalyser();
-        select (0);
+        const auto e = curve.read();   // open on the first band that's doing something
+        for (int b = 0; b < EqSettings::kBands && sel < 0; ++b) if (EqCurve::working (e, b)) select (b);
     }
     ~EqPanel() override { tapsOn (false); }
 
     void refresh() override
     {
         curve.refresh();
-        const auto e = curve.read();
-        for (int b = 0; b < EqSettings::kBands; ++b)
-            bandBtn[b]->setAlpha (EqCurve::exists (e, b) ? (e.bandOn[b] ? 1.0f : 0.6f) : 0.35f);
-        const bool dyn = std::abs (e.dynRange[sel]) > 0.05f;
-        for (auto* k : { &thresh, &attack, &release }) { k->slider.setAlpha (dyn ? 1.0f : 0.45f); k->label.setAlpha (dyn ? 1.0f : 0.45f); }
-        ext.button.setButtonText (ext.button.getToggleState() && ! live.hasSidechain() ? "NO SIDECHAIN" : "SIDECHAIN");
+        if (sel < 0) return;
+        if (isDynamic() != stripDynamic) layoutStrip();
+        const bool lost = ext.button.getToggleState() && ! live.hasSidechain();
+        ext.button.setButtonText (lost ? "NO INPUT" : "SIDECHAIN");
+        dodge();
     }
 
     void select (int b)
@@ -1010,53 +1159,125 @@ public:
         if (b == sel) return;
         sel = b;
         curve.selected = b;
-        for (int i = 0; i < EqSettings::kBands; ++i) bandBtn[i]->setToggleState (i == b, juce::dontSendNotification);
-        const juce::String n (b + 1), B = "Band " + n + ": ";
-        const EqSettings def;
+        strip.setVisible (b >= 0);
         // let go of the old band's parameters before the knobs move
         for (auto* k : { &freq, &gain, &q, &range, &thresh, &attack, &release }) k->attach.reset();
-        ext.attach.reset(); shelf.attach.reset();
-        freq.setup (*this, state, p + "EqFreq" + n, "FREQ", def.freq[b], 10.0f);
-        gain.setup (*this, state, p + "EqGain" + n, "GAIN", 0.0, 10.0f);
-        q.setup (*this, state, p + "EqQ" + n, "Q", def.q[b], 10.0f);
-        range.setup (*this, state, p + "EqDynRange" + n, "RANGE", 0.0, 10.0f);
-        thresh.setup (*this, state, p + "EqDynThresh" + n, "THRESHOLD", def.dynThresh[b], 10.0f);
-        attack.setup (*this, state, p + "EqDynAttack" + n, "ATTACK", def.dynAttack[b], 10.0f);
-        release.setup (*this, state, p + "EqDynRelease" + n, "RELEASE", def.dynRelease[b], 10.0f);
-        ext.setup (*this, state, p + "EqDynExt" + n, "SIDECHAIN");
-        shelf.button.setVisible (b == 0 || b == 3);
-        if (b == 0 || b == 3) shelf.setup (*this, state, p + (b == 0 ? "EqLowShelf" : "EqHighShelf"), "SHELF");
+        ext.attach.reset(); shelf.attach.reset(); power.attach.reset();
+        if (b < 0) { curve.repaint(); return; }
+
+        const juce::String n (b + 1), B = "Band " + n + ": ";
+        const EqSettings def;
+        strip.colour = EqCurve::bandColour (b);
+        strip.title = n;
+        freq.setup (strip, state, p + "EqFreq" + n, "FREQ", def.freq[b], 10.0f);
+        gain.setup (strip, state, p + "EqGain" + n, "GAIN", 0.0, 10.0f);
+        q.setup (strip, state, p + "EqQ" + n, "Q", def.q[b], 10.0f);
+        range.setup (strip, state, p + "EqDynRange" + n, "RANGE", 0.0, 10.0f);
+        thresh.setup (strip, state, p + "EqDynThresh" + n, "THRESHOLD", def.dynThresh[b], 10.0f);
+        attack.setup (strip, state, p + "EqDynAttack" + n, "ATTACK", def.dynAttack[b], 10.0f);
+        release.setup (strip, state, p + "EqDynRelease" + n, "RELEASE", def.dynRelease[b], 10.0f);
+        ext.setup (strip, state, p + "EqDynExt" + n, "SIDECHAIN");
+        power.setup (strip, state, p + "EqBand" + n + "On", "ON");
+        if (b == 0 || b == 3) shelf.setup (strip, state, p + (b == 0 ? "EqLowShelf" : "EqHighShelf"), "SHELF");
         freq.tip (B + "frequency");
         gain.tip (B + "boost or cut");
         q.tip (B + "width: low Q = broad, high Q = narrow");
-        range.tip (B + "dynamic EQ. How far the band moves when the signal gets loud there: down = it ducks, up = it expands. 0 = an ordinary static band.");
+        range.tip (B + "how far it moves when that part of the sound gets loud: down = it ducks, up = it expands");
         thresh.tip (B + "how loud that part of the spectrum has to get before the band starts moving");
         attack.tip (B + "how fast it moves");
         release.tip (B + "how fast it comes back");
+        power.button.setTooltip (B + "in or out");
         ext.button.setTooltip (B + "listen to the external sidechain instead of this track. Route the kick to Glow's sidechain input, and this band ducks whenever the kick hits.");
         shelf.button.setTooltip (B + "shelf (on) or bell (off)");
-        resized();
+        layoutStrip();
         curve.repaint();
     }
 
 protected:
     void layoutContent (juce::Rectangle<int> r) override
     {
-        auto bottom = r.removeFromBottom (128);
-        curve.setBounds (r.withTrimmedBottom (6));
-        auto row = bottom.removeFromTop (24);
-        for (auto* b : bandBtn) b->setBounds (row.removeFromLeft (38).reduced (2, 1));
-        row.removeFromLeft (10);
-        shelf.button.setBounds (row.removeFromLeft (60).reduced (0, 1));
-        analyser.setBounds (row.removeFromRight (92).reduced (0, 1));
-        const int kw = bottom.getWidth() / 7;
-        dynLabel.setBounds (bottom.getX() + 3 * kw + 20, row.getY(), 76, row.getHeight());
-        ext.button.setBounds (dynLabel.getRight() + 4, row.getY() + 1, 118, row.getHeight() - 2);
-        bottom.removeFromTop (4);
-        for (auto* k : { &freq, &gain, &q, &range, &thresh, &attack, &release }) k->place (bottom.removeFromLeft (kw), 14);
+        curve.setBounds (r);
+        analyser.setBounds (r.getX() + 10, r.getY() + 10, 92, 22);
+        layoutStrip();
     }
 
 private:
+    // the floating controls for the selected point
+    struct Strip : public juce::Component
+    {
+        juce::Colour colour;
+        juce::String title;
+        void paint (juce::Graphics& g) override
+        {
+            const auto r = getLocalBounds().toFloat().reduced (1.0f);
+            g.setColour (juce::Colour (0xee1a1814));
+            g.fillRoundedRectangle (r, 9.0f);
+            g.setColour (GlowLookAndFeel::edge.brighter (0.25f));
+            g.drawRoundedRectangle (r, 9.0f, 1.0f);
+            g.setColour (colour);
+            g.fillEllipse (juce::Rectangle<float> (20.0f, 20.0f).withCentre ({ 58.0f, 23.0f }));
+            g.setColour (GlowLookAndFeel::bg);
+            g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+            g.drawText (title, juce::Rectangle<float> (20.0f, 20.0f).withCentre ({ 58.0f, 23.0f }), juce::Justification::centred);
+        }
+    };
+
+    bool isDynamic() const { return sel >= 0 && std::abs (state.getRawParameterValue (p + "EqDynRange" + juce::String (sel + 1))->load()) > 0.05f; }
+
+    void step (int dir)
+    {
+        const auto e = curve.read();
+        for (int i = 1; i <= EqSettings::kBands; ++i)
+        {
+            const int b = (sel + dir * i + 8 * EqSettings::kBands) % EqSettings::kBands;
+            if (EqCurve::working (e, b)) { select (b); return; }
+        }
+    }
+
+    void layoutStrip()
+    {
+        if (sel < 0 || curve.getWidth() <= 0) return;
+        const bool dyn = stripDynamic = isDynamic();
+        constexpr int H = 116, kw = 78;
+        const int W = 108 + 3 * kw + 112 + (dyn ? 4 * kw : 0) + 28;
+        strip.setSize (W, H);
+        prev.setBounds (12, 13, 26, 20); next.setBounds (78, 13, 26, 20);
+        const bool canShelf = sel == 0 || sel == 3;
+        power.button.setBounds (12, 46, 92, 24);
+        shelf.button.setVisible (canShelf); shelf.button.setBounds (12, 76, 92, 24);
+        int x = 110;
+        for (auto* k : { &freq, &gain, &q }) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
+        dynamic.setBounds (x + 6, 46, 98, 24);
+        dynamic.setToggleState (dyn, juce::dontSendNotification);
+        ext.button.setVisible (dyn); ext.button.setBounds (x + 6, 76, 98, 24);
+        x += 112;
+        for (auto* k : { &range, &thresh, &attack, &release })
+        {
+            k->slider.setVisible (dyn); k->label.setVisible (dyn);
+            if (dyn) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
+        }
+        remove.setBounds (W - 26, 8, 18, 18);
+        atTop = false;
+        placeStrip();
+        dodge();
+        strip.repaint();
+    }
+    void placeStrip()
+    {
+        const auto c = curve.getBounds();
+        strip.setTopLeftPosition (c.getCentreX() - strip.getWidth() / 2, atTop ? c.getY() + 10 : c.getBottom() - 24 - strip.getHeight());
+    }
+    // sits at the bottom, and hops to the top while the selected point is underneath it
+    void dodge()
+    {
+        const auto at = curve.getPosition().toFloat();
+        const auto c = curve.getBounds();
+        const auto low = strip.getBounds().withY (c.getBottom() - 24 - strip.getHeight()).toFloat();
+        const auto zone = low.expanded (atTop ? 26.0f : 12.0f);
+        const bool want = zone.contains (curve.pointOf (sel) + at) || zone.contains (curve.pointOf (sel, true) + at);
+        if (want != atTop) { atTop = want; placeStrip(); }
+    }
+
     void tapsOn (bool on) { for (auto* t : { live.pre, live.post, live.sidechain }) t->setOn (on); }
     void applyAnalyser()
     {
@@ -1071,12 +1292,14 @@ private:
     Live live;
     EqCurve curve;
     ChoiceButtons voice;
-    juce::OwnedArray<juce::TextButton> bandBtn;
     juce::TextButton analyser;
-    juce::Label dynLabel;
+    Strip strip;
+    juce::TextButton prev { "<" }, next { ">" }, dynamic { "DYNAMIC" }, remove { "x" };
     Knob freq, gain, q, range, thresh, attack, release;
-    ToggleParam ext, shelf;
+    ToggleParam ext, shelf, power;
+    float lastRange[EqSettings::kBands] { -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f };
     int sel = -1;
+    bool stripDynamic = false, atTop = false;
 };
 
 //==============================================================================

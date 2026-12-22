@@ -93,6 +93,7 @@ Sessions and presets saved before these existed load as CLASSIC / Memory off and
 
 - **Sidechain input:** a second (stereo or mono) input bus. Any dynamic band and either compressor can listen to it.
 - **Up to 8 bands per path:** double-click an empty spot to add one, right-click a point to remove it.
+- **The EQ window** is one big graph. Each band has its own colour; click a point and its controls float over the graph (they move out of the way of the point), click empty space and they go away. DYNAMIC on the strip opens Range / Threshold / Attack / Release, and the shaded area shows how far the band can move.
 - **DYNAMICS (per band):** RANGE is how far the band moves (down = duck, up = expand, 0 = static), THRESHOLD is measured on just that band's part of the spectrum, plus ATTACK / RELEASE and SIDECHAIN. Phase-locked like everything else.
 - **Comp SIDECHAIN:** the detector listens to the sidechain. INPUT then sets the key's level only, and Auto Makeup stands aside so the ducking isn't undone.
 - **Factory preset "Kick Ducks Bass (Sidechain)":** route the kick to Glow's sidechain; the lows around 60 Hz duck by up to 9 dB and the comp pulls down the whole bass a little.
