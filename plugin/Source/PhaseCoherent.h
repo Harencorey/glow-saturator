@@ -122,6 +122,16 @@ namespace Coherent
     // from the numerator, so it works on these unchanged.
     inline Coeffs designMatched (Kind k, double fc, double gainDb, double q, double sr)
     {
+        if (k == Kind::highShelf)
+        {
+            // A high shelf is the same low shelf turned the other way up, plus a flat gain (exactly so
+            // in the analog circuit). Designing it directly puts its poles above the corner, past
+            // Nyquist for high corners, and the inverted cut then blows up. The low shelf's sit below it.
+            auto c = designMatched (Kind::lowShelf, fc, -gainDb, q, sr);
+            const double flat = std::pow (10.0, gainDb / 20.0);
+            c.b0 *= flat; c.b1 *= flat; c.b2 *= flat;
+            return c;
+        }
         const double g = std::abs (gainDb);
         fc = juce::jlimit (5.0, 0.45 * sr, fc);
         const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
@@ -129,8 +139,7 @@ namespace Coherent
         // analog prototype (corner at 1 rad/s): numerator n0 + n1 s + n2 s^2, denominator d0 + d1 s + d2 s^2
         double n0 = 1, n1 = 0, n2 = 1, d0 = 1, d1 = 0, d2 = 1;
         if (k == Kind::peak)           { n1 = A / q; d1 = 1.0 / (A * q); }
-        else if (k == Kind::lowShelf)  { n0 = A * A; n1 = A * rA / q; n2 = A; d0 = 1; d1 = rA / q; d2 = A; }
-        else                           { n0 = A; n1 = A * rA / q; n2 = A * A; d0 = A; d1 = rA / q; d2 = 1; }
+        else                           { n0 = A * A; n1 = A * rA / q; n2 = A; d0 = 1; d1 = rA / q; d2 = A; }   // low shelf
 
         const double wn = std::sqrt (d0 / d2) * w0, zeta = d1 / (2.0 * std::sqrt (d0 * d2));
         const double r = std::exp (-zeta * wn);

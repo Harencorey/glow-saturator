@@ -46,12 +46,27 @@ def analog(kind, f, fc, g, q):
 for name, kind, fc, g, q, kw in [("bell 12k +8 Q1", "bell", 12000, 8, 1, dict(dryF3=12000, dryG3=8, dryQ3=1)),
                                  ("bell 12k -8 Q1", "bell", 12000, -8, 1, dict(dryF3=12000, dryG3=-8, dryQ3=1)),
                                  ("shelf 10k +8", "shelf", 10000, 8, .7, dict(dryF4=10000, dryG4=8, dryQ4=.7)),
+                                 ("shelf 10k -9", "shelf", 10000, -9, .7, dict(dryF4=10000, dryG4=-9, dryQ4=.7)),
+                                 ("shelf 16k -9", "shelf", 16000, -9, .7, dict(dryF4=16000, dryG4=-9, dryQ4=.7)),
+                                 ("shelf 20k -9", "shelf", 20000, -9, .7, dict(dryF4=20000, dryG4=-9, dryQ4=.7)),
+                                 ("shelf 20k +9", "shelf", 20000, 9, .7, dict(dryF4=20000, dryG4=9, dryQ4=.7)),
                                  ("bell 200 +8 Q2", "bell", 200, 8, 2, dict(dryF2=200, dryG2=8, dryQ2=2))]:
     row = []
     for v in (0, 1):
         f, m = curve(dryEq=1, dryEqV=v, **kw); b = (f > 20) & (f < 20000)
         row.append(np.abs(m[b] - analog(kind, f[b], fc, g, q)).max())
-    ok &= row[1] < 1.0; print(f"  {name:16s} CLASSIC {row[0]:.2f}   OPEN {row[1]:.2f}")
+    ok &= row[1] < (1.5 if fc >= 20000 else 1.0) and row[1] <= row[0] + 0.05;   # (a corner at the very top is the hardest case)
+    print(f"  {name:16s} CLASSIC {row[0]:.2f}   OPEN {row[1]:.2f}")
+worst = 0.0
+for v in (1, 2, 3):   # extreme settings must never run away
+    for fc in (12000, 16000, 20000):
+        for g in (-18, -9, 9, 18):
+            for q in (.1, .7, 10):
+                for mix in (0, 50, 100):
+                    kw = dict(drive=0, auto=0, wetEq=1, wetEqV=v, wetF4=fc, wetG4=g, wetQ4=q, dryEq=1, dryEqV=v, dryF4=fc, dryG4=-g, dryQ4=q)
+                    kw.update({0: DRY, 50: dict(dryLevel=0), 100: {}}[mix])
+                    worst = max(worst, np.abs(np.nan_to_num(render(x[:SR // 2], **kw), nan=1e9, posinf=1e9)).max())
+good = worst < 20 * np.abs(x).max(); ok &= good; print(f"   extreme high shelves, all new voices, every path: loudest peak {worst:.2f} (input {np.abs(x).max():.2f}) {'OK' if good else 'RUNAWAY'}")
 print("   PUNCH: -3 dB-from-peak bandwidth of a 1 kHz bell, Q knob 1 (octaves)")
 for g in (2, 4, 6, 9, 12):
     r = []

@@ -124,6 +124,27 @@ int main()
         std::printf ("EQ window: 8 points added where clicked, a 9th ignored, all removed  %s\n", good ? "OK" : "FAIL");
         ok &= good;
     }
+    {   // every EQ design the knobs (and dynamics on top) can reach is stable, and close to the analog curve
+        int bad = 0, total = 0; double err = 0.0;
+        for (double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+            for (auto kind : { Coherent::Kind::peak, Coherent::Kind::lowShelf, Coherent::Kind::highShelf })
+                for (double f = 20.0; f <= 20000.0; f *= 1.06)
+                    for (double gain : { -36.0, -24.0, -18.0, -12.0, -9.0, -6.0, -3.0, -0.5, 0.0, 0.5, 3.0, 6.0, 9.0, 12.0, 18.0, 24.0, 36.0 })
+                        for (double q : { 0.05, 0.1, 0.3, 0.7, 1.0, 2.0, 5.0, 10.0, 30.0 })
+                        {
+                            const auto c = Coherent::designMatched (kind, f, gain, q, rate);
+                            const bool stable = std::isfinite (c.b0 + c.b1 + c.b2 + c.a1 + c.a2) && std::abs (c.a2) < 1.0 && std::abs (c.a1) < 1.0 + c.a2;
+                            ++total; bad += ! stable;
+                            if (q == 0.7 && std::abs (gain) <= 12.0)   // (magDb counts a filter twice) shelves: the far end lands on the knob's gain
+                            {
+                                if (kind == Coherent::Kind::highShelf) err = std::max (err, std::abs (Coherent::magDb (c, 0.001, rate)));
+                                if (kind == Coherent::Kind::lowShelf)  err = std::max (err, std::abs (0.5 * Coherent::magDb (c, 0.001, rate) - gain));
+                            }
+                        }
+        const bool good = bad == 0 && err < 0.05;
+        std::printf ("matched EQ designs: %d of %d unstable, shelf floor error %.3f dB  %s\n", bad, total, err, good ? "OK" : "FAIL");
+        ok &= good;
+    }
     // ---- presets ----
     {
         auto check = [&ok] (bool c, const char* what) { std::printf ("  %-62s %s\n", what, c ? "OK" : "FAIL"); ok &= c; };
