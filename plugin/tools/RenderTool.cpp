@@ -45,6 +45,7 @@ int main (int argc, char** argv)
         else if (key == "hpf")     p.hpfHz = v;
         else if (key == "hpf24")   p.hpfSlope = v > 0.5f ? 2 : 1;   // legacy key
         else if (key == "type")    p.type = (int) v;                // 0 tube, 1 iron, 2 tape, 3 diode
+        else if (key == "mem")     p.magMemory = v > 0.5f;           // IRON / TAPE magnetic memory
         else if (key == "slope")   p.hpfSlope = (int) v;            // 0 = 6, 1 = 12, 2 = 24, 3 = 36 dB/oct
         else if (key == "keep")    p.keepLows = v > 0.5f;
         else if (key == "dryLevel") legacyDryDb = v;   // old keys: the Dry/Wet balance -> Mix (+ Output)
@@ -72,6 +73,9 @@ int main (int argc, char** argv)
             else if (k == "Hpf")    st.comp.detectorHpf = v > 0.5f;
             else if (k == "Mix")    st.comp.mix = v;
             else if (k == "Auto")   st.comp.autoMakeup = v > 0.5f;
+            else if (k == "EqV")    st.eq.voice = (int) v;       // 0 classic, 1 open, 2 punch, 3 passive
+            else if (k == "CompV")  st.comp.voice = (int) v;     // 0 classic, 1 stress
+            else if (k == "Emph")   st.comp.detectorEmph = v > 0.5f;
             else if (k == "Order")  st.compFirst = v > 0.5f;   // 1 = Comp -> EQ
             else return false;
         }

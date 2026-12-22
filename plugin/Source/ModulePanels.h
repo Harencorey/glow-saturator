@@ -253,7 +253,7 @@ public:
         close.setBounds (top.removeFromRight (64));
         top.removeFromRight (8);
         power.button.setBounds (top.removeFromRight (44));
-        if (headerExtra != nullptr) { top.removeFromRight (8); headerExtra->setBounds (top.removeFromRight (56)); }
+        if (headerExtra != nullptr) { top.removeFromRight (8); headerExtra->setBounds (top.removeFromRight (headerExtraW).expanded (0, 2)); }
         layoutContent (getLocalBounds().withTrimmedTop (36).reduced (12, 6));
     }
 
@@ -262,7 +262,8 @@ public:
 
 protected:
     virtual void layoutContent (juce::Rectangle<int>) = 0;
-    juce::Component* headerExtra = nullptr;   // e.g. LINK on the pre-saturation EQ
+    juce::Component* headerExtra = nullptr;   // the circuit voice buttons
+    int headerExtraW = 56;
 
 private:
     juce::String titleText;
@@ -428,6 +429,7 @@ public:
             const juce::String n (b + 1);
             e.freq[b] = v ("EqFreq" + n, e.freq[b]); e.gain[b] = v ("EqGain" + n); e.q[b] = v ("EqQ" + n, 0.7f);
         }
+        e.voice = (int) std::lround (v ("EqVoice"));
         e.lowShelf = v ("EqLowShelf") > 0.5f;
         e.highShelf = v ("EqHighShelf") > 0.5f;
         for (int b = 0; b < 4; ++b) e.bandOn[b] = v ("EqBand" + juce::String (b + 1) + "On", 1.0f) > 0.5f;
@@ -459,7 +461,7 @@ public:
     void refresh()
     {
         const auto e = read();
-        bool same = e.on == shown.on && e.lowShelf == shown.lowShelf && e.highShelf == shown.highShelf;
+        bool same = e.on == shown.on && e.voice == shown.voice && e.lowShelf == shown.lowShelf && e.highShelf == shown.highShelf;
         for (int b = 0; b < 4 && same; ++b)
             same = e.bandOn[b] == shown.bandOn[b] && std::abs (e.freq[b] - shown.freq[b]) < 1.0e-3f && std::abs (e.gain[b] - shown.gain[b]) < 1.0e-4f
                    && std::abs (e.q[b] - shown.q[b]) < 1.0e-4f;
@@ -791,8 +793,14 @@ class EqPanel : public ModulePanel
 public:
     void setSoloHandler (std::function<void (int)> f) override { curve.onSolo = std::move (f); }
     EqPanel (juce::AudioProcessorValueTreeState& s, const juce::String& prefix, const juce::String& pathName)
-        : ModulePanel (s, juce::String::fromUTF8 ("GLOW  \xe2\x80\x94  ") + pathName + " EQUALIZER", prefix + "EqOn"), curve (s, prefix)
+        : ModulePanel (s, juce::String::fromUTF8 ("GLOW  \xe2\x80\x94  ") + pathName + " EQUALIZER", prefix + "EqOn"), curve (s, prefix), voice (s, prefix + "EqVoice", EqVoice::count)
     {
+        voice.tip ("EQ circuit. CLASSIC: Glow's original digital curves. OPEN: the same EQ with true analog-shaped top end (no squeezing near 20 kHz). "
+                   "PUNCH: American console style, bells get narrower the harder you push (Q reads true at 6 dB). "
+                   "PASSIVE: broad tube-program-EQ curves; boosting the low shelf also scoops the low mids just above it (band 1 Q sets how much).");
+        addAndMakeVisible (voice);
+        headerExtra = &voice;
+        headerExtraW = 344;
         addAndMakeVisible (curve);
         const float defF[4] { 80.0f, 400.0f, 2500.0f, 10000.0f }, defQ[4] { 0.7f, 1.0f, 1.0f, 0.7f };
         for (int b = 0; b < 4; ++b)
@@ -850,6 +858,7 @@ protected:
 
 private:
     EqCurve curve;
+    ChoiceButtons voice;
     Knob freq[4], gain[4], q[4];
     juce::Label bandLabel[4];
     std::atomic<float>* bandOn[4] {};
@@ -899,7 +908,7 @@ public:
     CompPanel (juce::AudioProcessorValueTreeState& s, const juce::String& prefix, const juce::String& pathName,
                std::function<float()> grSource, std::function<float()> makeupSource)
         : ModulePanel (s, juce::String::fromUTF8 ("GLOW  \xe2\x80\x94  ") + pathName + " COMPRESSOR", prefix + "CompOn"),
-          ratio (s, prefix + "CompRatio", 4), colour (s, prefix + "CompColour", 3), getGr (std::move (grSource)), getMakeup (std::move (makeupSource))
+          ratio (s, prefix + "CompRatio", 4), colour (s, prefix + "CompColour", 3), voice (s, prefix + "CompVoice", CompVoice::count), getGr (std::move (grSource)), getMakeup (std::move (makeupSource))
     {
         input.setup (*this, s, prefix + "CompInput", "INPUT", 0.0);
         attack.setup (*this, s, prefix + "CompAttack", "ATTACK", 5.0);
@@ -913,6 +922,13 @@ public:
         mix.tip ("Parallel compression: blends the uncompressed signal back in. 100% = fully compressed.");
         ratio.tip ("Ratio: how hard it compresses once it's working. The knee gets harder as the ratio goes up; NUKE is a brickwall.");
         colour.tip ("Distortion colour: CLEAN, DIST 2 (2nd harmonic, warm and thick) or DIST 3 (3rd harmonic, edgier)");
+        voice.tip ("Compressor circuit. CLASSIC: Glow's original. STRESS: hardware-style. Every ratio has its own knee (very wide at 2:1), "
+                   "10:1 is an optical type that lets go slowly after long compression, NUKE releases fast then slow, and the distortion modes mix 2nd and 3rd harmonics.");
+        addAndMakeVisible (voice);
+        headerExtra = &voice;
+        headerExtraW = 180;
+        emph.setup (*this, s, prefix + "CompEmph", "DETECTOR 6K");
+        emph.button.setTooltip ("Detector emphasis: the compressor reacts more to harsh upper mids (around 6 kHz), so it tames bite and sibilance first");
         hpf.button.setTooltip ("Detector high-pass: stops kick and bass from pumping the compressor");
         gr.setTooltip ("Gain reduction: how much the compressor is turning things down");
         addAndMakeVisible (ratio);
@@ -974,6 +990,7 @@ protected:
         r.removeFromTop (10);
         auto row = r.removeFromTop (28);
         hpf.button.setBounds (row.removeFromLeft (140));
+        emph.button.setBounds (hpf.button.getBounds().translated (0, 31).withHeight (26));
         row.removeFromLeft (8);
         autoMakeup.button.setBounds (row.removeFromLeft (140));
         makeupReadout.setBounds (autoMakeup.button.getBounds().translated (0, 30).withHeight (16));
@@ -981,8 +998,8 @@ protected:
 
 private:
     Knob input, attack, release, output, mix;
-    ChoiceButtons ratio, colour;
-    ToggleParam hpf, autoMakeup;
+    ChoiceButtons ratio, colour, voice;
+    ToggleParam hpf, autoMakeup, emph;
     juce::Label makeupReadout;
     std::atomic<float>* pAuto = nullptr;
     juce::Label ratioLabel, colourLabel;

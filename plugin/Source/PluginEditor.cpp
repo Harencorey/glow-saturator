@@ -392,6 +392,10 @@ GlowEditor::GlowEditor (GlowProcessor& p)
         for (int i = 0; i < kNumTypes; ++i)
             typeBtn[i].onClick = [this, i] { typeAttach->setValueAsCompleteGesture ((float) i); };
     }
+    magMemory.setup (body, s, "magMemory", "MEMORY");
+    magMemory.button.setTooltip ("MEMORY (Iron and Tape): magnetic hysteresis. The core holds on to part of what it saturated, so loud passages "
+                                 "thicken and lean into the next cycle. Off = Glow's original Iron and Tape.");
+    showType (proc.apvts.getRawParameterValue ("driveType") != nullptr ? (int) std::lround (proc.apvts.getRawParameterValue ("driveType")->load()) : 0);
     preEqLink.setup (body, s, "preEqLink", "MIRROR");
     preEqLink.button.getProperties().set ("lamp", true);
     preEqLink.button.setTooltip ("MIRROR: the exact opposite of this EQ runs after the tubes (dashed curve). You change what "
@@ -612,6 +616,7 @@ void GlowEditor::showType (int t)
         "DENSITY (Diode): the diodes. Low = germanium (soft knee, gentle). High = silicon (hard knee, more bite)." };
     for (int i = 0; i < kNumTypes; ++i) typeBtn[i].setTooltip (what[i]);
     density.tip (dens[t]);
+    magMemory.button.setVisible (t == DriveTypes::iron || t == DriveTypes::tape);
     body.repaint();
 }
 
@@ -1049,6 +1054,7 @@ void GlowEditor::applyLayout()
         const int tw = 64, tg = 4, groupW = kNumTypes * tw + (kNumTypes - 1) * tg, tx0 = centreCard.getCentreX() - groupW / 2;
         for (int i = 0; i < kNumTypes; ++i)
             typeBtn[i].setBounds (tx0 + i * (tw + tg), cy - 14, tw, 28);
+        magMemory.button.setBounds (tx0 + kNumTypes * (tw + tg) + 8, cy - 14, 76, 28);
         const int mx = leftCard.getX() + 30, mw = jmin (470, tx0 - 52 - 24 - mx);
         inMeter.setBounds (mx, cy - 24, mw, 12);
         outMeter.setBounds (mx, cy - 4, mw, 25);

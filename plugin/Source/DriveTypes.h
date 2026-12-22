@@ -65,10 +65,19 @@ namespace DriveTypes
     {
         double ironLp = 0.0;     // IRON: core flux (low-passed signal)
         double tapeLp = 0.0;     // TAPE: low band (the highs are what's above it)
-        void reset() { ironLp = tapeLp = 0.0; }
-        void resetType (int) {}   // (no core has memory beyond these filters)
+        double ironMem = 0.0, tapeMem = 0.0;   // magnetic memory (see kMemIron)
+        void reset() { ironLp = tapeLp = ironMem = tapeMem = 0.0; }
+        void resetType (int t) { if (t == iron) ironMem = 0.0; if (t == tape) tapeMem = 0.0; }
         void update (const struct Settings& s, float v) noexcept;
     };
+
+    // Magnetic memory (hysteresis). Iron and tape don't follow one fixed curve: after a peak the
+    // material stays partly magnetised, so the way down is not the way up. Here, what the
+    // saturation takes off the signal leaks back into the core a moment later. A quiet signal
+    // loses nothing, so nothing leaks back: it stays exactly unity gain and zero phase when
+    // clean, which the Dry/Wet lock depends on. Loop gain < 1, so it can't run away.
+    inline constexpr float kMemIron = 0.35f, kMemTape = 0.30f;
+    inline constexpr double kMemIronHz = 90.0, kMemTapeHz = 900.0;
 
     // Per-block settings derived from Density (and the sample rate)
     struct Settings
@@ -76,6 +85,8 @@ namespace DriveTypes
         float ironA = 0.0f;        // IRON flux low-pass coefficient
         float tapeA = 0.0f;        // TAPE split low-pass coefficient
         float tapeHfDrive = 1.0f;  // TAPE: how much harder the highs hit their own saturation
+        float memory = 0.0f;       // 0..1: magnetic memory amount (0 = the original cores)
+        float ironMemA = 0.0f, tapeMemA = 0.0f;   // its lag, as low-pass coefficients
     };
 
     inline void State::update (const Settings& s, float v) noexcept
@@ -100,6 +111,8 @@ namespace DriveTypes
         // 0 .. +12 dB harder. 50 % = 6 kHz, +6 dB.
         s.tapeA = onePoleCoeff (12000.0 * std::pow (0.25, (double) d), fsOs);
         s.tapeHfDrive = std::pow (10.0f, 12.0f * d / 20.0f);
+        s.ironMemA = onePoleCoeff (kMemIronHz, fsOs);
+        s.tapeMemA = onePoleCoeff (kMemTapeHz, fsOs);
         return s;
     }
 
@@ -122,7 +135,12 @@ namespace DriveTypes
                 // Odd (o = its gain, already inside 'gain') only pushes the flux harder: the clean
                 // part stays at the nominal level, so Odd never turns the highs up.
                 const float gn = gain / o, xn = v * gn, phi = (float) st.ironLp * gn;
-                return xn - phi + evenScaled ([] (float q) { return soft2 (q, kAsym[iron]); }, phi * o, e) / o;
+                if (s.memory <= 0.0f)
+                    return xn - phi + evenScaled ([] (float q) { return soft2 (q, kAsym[iron]); }, phi * o, e) / o;
+                const float u = phi * o + s.memory * kMemIron * (float) st.ironMem;
+                const float b = evenScaled ([] (float q) { return soft2 (q, kAsym[iron]); }, u, e);
+                st.ironMem += (double) s.ironMemA * ((double) (u - b) - st.ironMem);
+                return xn - phi + b / o;
             }
             case tape:
             {
@@ -130,7 +148,12 @@ namespace DriveTypes
                 // signal goes through a soft, mostly odd saturation
                 const float lo = (float) st.tapeLp * gain, hi = x - lo;
                 const float hiS = soft2 (hi * s.tapeHfDrive, 0.0f) / s.tapeHfDrive;
-                return evenScaled ([] (float q) { return soft2 (q, kAsym[tape]); }, lo + hiS, e);
+                if (s.memory <= 0.0f)
+                    return evenScaled ([] (float q) { return soft2 (q, kAsym[tape]); }, lo + hiS, e);
+                const float u = lo + hiS + s.memory * kMemTape * (float) st.tapeMem;
+                const float b = evenScaled ([] (float q) { return soft2 (q, kAsym[tape]); }, u, e);
+                st.tapeMem += (double) s.tapeMemA * ((double) (u - b) - st.tapeMem);
+                return b;
             }
             case diode:
                 return evenScaled ([&diodeKnee] (float q) { return clipKnee (q, diodeKnee, kAsym[diode]); }, x, e);

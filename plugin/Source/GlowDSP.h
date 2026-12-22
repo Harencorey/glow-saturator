@@ -71,6 +71,7 @@ public:
     struct Params
     {
         int type = DriveTypes::tube;   // TUBE / IRON / TAPE / DIODE
+        bool magMemory = false; // IRON / TAPE: magnetic memory (hysteresis)
         float drive = 25.0f;    // 0..100     macro: more of both even and odd
         float even = 50.0f;     // 0..100     50 = as measured, 0 = no even harmonics, 100 = 3x
         float odd = 50.0f;      // 0..100     50 = as measured, -/+12 dB of clipping depth at 0/100
@@ -200,6 +201,7 @@ public:
         oddPowAvg = refPowAvg = 0.0f;
         curType = oldType = juce::jlimit (0, (int) DriveTypes::count - 1, params.type);
         typeFade = 0.0f;
+        memSnap = true;
         for (auto* k : { &kIn, &kOut }) for (auto& c : *k) { c[0].reset(); c[1].reset(); }
         inShort = outShort = inBlock = inLong = outLong = 0.0f;
         autoGainDb = autoApplied = 0.0f;
@@ -486,6 +488,12 @@ public:
         double powOdd = 0.0, powRef = 0.0;   // block energy: actual vs nominal-Odd output stage
         float sumDist = 0.0f, sumOut = 0.0f; // for the glow meter: distortion vs clean-signal energy
         if (postComp && ! smPost.isSmoothing() && typeFade <= 0.0f) postComp = false;
+        {   // magnetic memory on/off glides over ~30 ms
+            const float want = params.magMemory ? 1.0f : 0.0f;
+            memNow = memSnap ? want : want + (memNow - want) * std::exp (-(float) n / (0.03f * (float) sr));
+            memSnap = false;
+            if (std::abs (memNow - want) < 1.0e-3f) memNow = want;
+        }
         const bool otherTypes = curType != DriveTypes::tube || typeFade > 0.0f || postComp;
         // the output gain over this block (for the switch compensation)
         const float pStart = smPost.getCurrentValue();
@@ -725,7 +733,8 @@ private:
     {
         using namespace DriveTypes;
         const double fsOs = sr * (double) oversampler->getOversamplingFactor();
-        const auto set = settingsFor (density, fsOs);
+        auto set = settingsFor (density, fsOs);
+        set.memory = memNow;
         const float oddLin = 1.0f / oddInv;   // the Odd gain inside the drive gain
         const bool diodeUsed = curType == diode || (typeFade > 0.0f && oldType == diode);
         if (diodeUsed && diodeKnee.needs (diodeSharp (density))) diodeKnee.build (diodeSharp (density));
@@ -964,6 +973,8 @@ private:
     bool firstBlock = true;
     // drive type: the active core, and the one fading out after a switch
     int curType = DriveTypes::tube, oldType = DriveTypes::tube;
+    float memNow = 0.0f;             // magnetic memory amount (glides when switched)
+    bool memSnap = true;
     float typeFade = 0.0f;           // 1 -> 0: weight of the outgoing core
     float oldG = 1.0f, oldP = 1.0f;  // outgoing core's drive gain and output gain
     KneeTable diodeKnee;             // DIODE curve (rebuilt only when Density moves)

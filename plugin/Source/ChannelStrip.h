@@ -20,7 +20,60 @@ struct EqSettings
     bool lowShelf = true;    // band 1: shelf or bell
     bool highShelf = true;   // band 4: shelf or bell
     bool bandOn[4] { true, true, true, true };   // per-band bypass (double-click a point)
+    int voice = 0;           // EqVoice: CLASSIC (up to v0.1.x), OPEN, PUNCH, PASSIVE
 };
+
+// How the EQ's knobs turn into filters. All of it is curve shape, so the phase lock, Mix and
+// Keep Lows work the same in every voice.
+namespace EqVoice
+{
+    enum Voice { classic = 0, open, punch, passive, count };
+    inline constexpr const char* names[count] { "CLASSIC", "OPEN", "PUNCH", "PASSIVE" };
+    static constexpr int kStages = 5;   // the 4 bands + PASSIVE's low-end companion
+
+    struct Band { bool on = false; float freq = 1000.0f, gain = 0.0f, q = 1.0f; };
+
+    // PUNCH: proportional Q. The skirt height of a bell goes with (A - 1/A) / Q, so scaling Q by
+    // that keeps the skirts in place while the tip gets taller: broad at small moves, focused at
+    // big ones. The Q knob reads true at 6 dB.
+    inline float proportionalQ (float q, float gainDb)
+    {
+        const float A = std::pow (10.0f, std::abs (gainDb) / 40.0f), ref = 0.70459f;   // A - 1/A at 6 dB
+        return q * juce::jlimit (0.3f, 3.0f, (A - 1.0f / A) / ref);
+    }
+
+    // what stage i (0..3 = the bands, 4 = the companion) runs for these settings
+    inline Band resolve (const EqSettings& s, int i)
+    {
+        if (i < 4)
+        {
+            Band b { s.bandOn[i], s.freq[i], s.gain[i], s.q[i] };
+            const bool shelf = (i == 0 && s.lowShelf) || (i == 3 && s.highShelf);
+            if (s.voice == punch && ! shelf) b.q = proportionalQ (b.q, b.gain);
+            if (s.voice == passive)
+            {
+                // passive LC network: everything is broad
+                b.q *= shelf ? 0.75f : 0.6f;
+                if (i == 0 && shelf && b.gain > 0.0f)
+                {
+                    b.gain -= resolve (s, 4).gain;
+                    b.freq = juce::jmin (20000.0f, b.freq * 1.7f);   // so the knob frequency is well inside the boost
+                }
+            }
+            return b;
+        }
+        // PASSIVE low shelf, boosting: the "boost and attenuate at once" move. A second, higher
+        // shelf cuts while the main one boosts by the same extra amount: the bottom still lands
+        // on the knob's gain, with a dip above it that clears out the low mids. Q sets the dip.
+        Band c;
+        c.on = s.voice == passive && s.bandOn[0] && s.lowShelf && s.gain[0] > 0.0f;
+        if (! c.on) return c;
+        c.freq = juce::jmin (20000.0f, s.freq[0] * 7.0f);
+        c.gain = -juce::jmin (9.0f, 0.55f * s.gain[0] * juce::jlimit (0.0f, 2.0f, s.q[0] / 0.7f));
+        c.q = 0.6f;
+        return c;
+    }
+}
 
 // 4-band EQ built from phase-coherent bands (see PhaseCoherent.h). The path that owns the
 // EQ runs the bands; the other path runs their all-passes (allpassOnOtherPath), so the two
@@ -31,7 +84,7 @@ public:
     void prepare (double sampleRate, int maxBlock)
     {
         sr = sampleRate;
-        for (int b = 0; b < 4; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (b, true, true));
+        for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (b, true, true));
         reset();
     }
 
@@ -42,7 +95,7 @@ public:
     // coherent: phase-lock to the other path (it's audible); otherwise ordinary EQ curves
     void plan (const EqSettings& s, bool allowed, int n, bool coherent = true)
     {
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < EqVoice::kStages; ++b)
         {
             auto& st = stages[(size_t) b];
             const auto k = kindFor (b, s.lowShelf, s.highShelf);
@@ -52,28 +105,30 @@ public:
                 st.setKind (k);
                 st.snapNext();
             }
-            st.plan (s.on && allowed && s.bandOn[b], s.freq[b], s.gain[b], s.q[b], n, coherent);
+            st.setMatched (s.voice != EqVoice::classic);
+            const auto r = EqVoice::resolve (s, b);
+            st.plan (s.on && allowed && r.on, r.freq, r.gain, r.q, n, coherent);
         }
     }
 
     // own path: the bands
     void process (juce::dsp::AudioBlock<float>& block)
     {
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < EqVoice::kStages; ++b)
             if (stages[(size_t) b].busy()) main[(size_t) b].process (stages[(size_t) b], block);
     }
 
     // the other path: this EQ's all-passes (state lives here, one set per EQ)
     void allpassOnOtherPath (juce::dsp::AudioBlock<float>& block)
     {
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < EqVoice::kStages; ++b)
             if (stages[(size_t) b].busy()) comp[(size_t) b].process (stages[(size_t) b], block);
     }
     // a third path (Keep Lows' clean lows, added back to this EQ's path): the same all-passes,
     // with their own state
     void allpassOnKeepPath (juce::dsp::AudioBlock<float>& block)
     {
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < EqVoice::kStages; ++b)
             if (stages[(size_t) b].busy()) comp2[(size_t) b].process (stages[(size_t) b], block);
     }
     void resetKeepAllpass() { for (auto& a : comp2) a.reset(); }
@@ -84,25 +139,28 @@ public:
     static float responseDb (const EqSettings& s, double f, double sampleRate = 48000.0)
     {
         double total = 0.0;
-        for (int b = 0; b < 4; ++b)
-            if (s.bandOn[b] && std::abs (s.gain[b]) >= 0.01f)
-                total += Coherent::Stage::responseDb (kindFor (b, s.lowShelf, s.highShelf), s.freq[b], s.gain[b],
-                                                      juce::jmax (0.1f, s.q[b]), f, sampleRate);
+        for (int b = 0; b < EqVoice::kStages; ++b)
+        {
+            const auto r = EqVoice::resolve (s, b);
+            if (r.on && std::abs (r.gain) >= 0.01f)
+                total += Coherent::Stage::responseDb (kindFor (b, s.lowShelf, s.highShelf), r.freq, r.gain,
+                                                      juce::jmax (0.1f, r.q), f, sampleRate, s.voice != EqVoice::classic);
+        }
         return (float) total;
     }
 
 private:
     static Coherent::Kind kindFor (int b, bool lowShelf, bool highShelf)
     {
-        if (b == 0 && lowShelf) return Coherent::Kind::lowShelf;
+        if (b == 4 || (b == 0 && lowShelf)) return Coherent::Kind::lowShelf;
         if (b == 3 && highShelf) return Coherent::Kind::highShelf;
         return Coherent::Kind::peak;
     }
 
     double sr = 48000.0;
-    std::array<Coherent::Stage, 4> stages;
-    std::array<Coherent::Main, 4> main;
-    std::array<Coherent::Allpass, 4> comp, comp2;
+    std::array<Coherent::Stage, EqVoice::kStages> stages;
+    std::array<Coherent::Main, EqVoice::kStages> main;
+    std::array<Coherent::Allpass, EqVoice::kStages> comp, comp2;
 };
 
 //==============================================================================
@@ -122,7 +180,25 @@ struct CompSettings
     bool detectorHpf = false; // 100 Hz high-pass on the detector only
     float mix = 100.0f;       // 0..100 %: parallel blend of the uncompressed signal
     bool autoMakeup = false;  // automatic makeup gain from Input + Ratio (Output trims on top)
+    int voice = 0;            // CompVoice: CLASSIC (up to v0.1.x) or STRESS
+    bool detectorEmph = false; // detector boosted around 6 kHz: reacts to harsh upper mids
 };
+
+// STRESS follows the published behaviour of the classic knob-per-ratio hardware (its manual and
+// spec sheet; no measurements of a unit yet, so numbers marked "est." are to be tuned by ear):
+//  - every ratio has its own knee: ~30 dB wide and parabolic at 2:1, tightening to nearly hard
+//    at 20:1 (the 30 dB is published, the ones between are est.)
+//  - 10:1 is an optical type: part of the release hangs on, longer the longer it has been
+//    compressing, stretching to ~20 s at the slowest Release
+//  - NUKE releases on a log curve: quick at first, then slower as it comes back up
+//  - the detector high-pass is a gentle 100 Hz, 6 dB/oct; optional 6 kHz detector emphasis
+//  - DIST 2 is mostly 2nd harmonic; DIST 3 adds 3rd on top of the 2nd rather than replacing it.
+//    Around 1 % at the threshold level, rising to several % when pushed
+namespace CompVoice
+{
+    enum Voice { classic = 0, stress, count };
+    inline constexpr const char* names[count] { "CLASSIC", "STRESS" };
+}
 
 class Compressor
 {
@@ -138,6 +214,8 @@ public:
         nch = juce::jlimit (1, kMaxCh, numChannels);
         factor = juce::jmax (1, osFactor);
         for (auto& f : scHpf) f.setHighPass (100.0, 0.70710678, sr);
+        for (auto& f : scHpf6) f.setOnePoleHighPass (100.0, sr);
+        for (auto& f : scEmph) f.setPeak (juce::jmin (6000.0, 0.45 * sr), 9.0, 0.7, sr);   // amount and width: est.
         for (auto& f : dcBlock) f.setOnePoleHighPass (5.0, sr * factor);
         gComp.assign ((size_t) maxBlock + 1, 1.0f);
         gOut.assign ((size_t) maxBlock + 1, 1.0f);
@@ -152,6 +230,9 @@ public:
     void reset()
     {
         for (auto& f : scHpf) f.reset();
+        for (auto& f : scHpf6) f.reset();
+        for (auto& f : scEmph) f.reset();
+        optoFast = optoMem = 0.0f;
         for (auto& f : dcBlock) f.reset();
         grDb = 0.0f;
         env = 0.0f;
@@ -189,14 +270,22 @@ public:
 
         const int r = juce::jlimit (0, kNumRatios - 1, s.ratio);
         const float ratio = kRatio[r];
-        const float knee = kKnee[r];
+        const bool stress = s.voice == CompVoice::stress;
+        const bool opto = stress && r == kOptoRatio;
+        const float knee = stress ? kKneeStress[r] : kKnee[r];
         const float slope = 1.0f - 1.0f / ratio;            // 0 at 1:1, ~1 at Nuke
         const bool nuke = r == kNumRatios - 1;
         // Nuke: brickwall-fast attack regardless of the knob, like slamming the real thing
-        const float atkMs = nuke ? juce::jmin (s.attackMs, 0.1f) : s.attackMs;
+        // (STRESS: the Attack knob keeps working on NUKE, as on the hardware; the optical type can't
+        // react faster than a couple of ms)
+        const float atkMs = nuke && ! stress ? juce::jmin (s.attackMs, 0.1f) : opto ? juce::jmax (s.attackMs, 2.0f) : s.attackMs;
         const float aAtk = std::exp (-1.0f / (juce::jmax (0.02f, atkMs) * 0.001f * (float) sr));
         const float aRel = std::exp (-1.0f / (juce::jmax (10.0f, s.releaseMs) * 0.001f * (float) sr));
         const float aEnv = std::exp (-1.0f / (0.010f * (float) sr));
+
+        const float kRelNuke = 1.0f / (juce::jmax (10.0f, s.releaseMs) * 0.001f * (float) sr);
+        const float aMemUp = std::exp (-1.0f / (0.6f * (float) sr));   // the cell "warms up" over ~0.6 s (est.)
+        const float aMemDn = std::exp (-1.0f / (kOptoTail * juce::jmax (10.0f, s.releaseMs) * 0.001f * (float) sr));
 
         float minGain = 0.0f;
         double sumIn = 0.0, sumOut = 0.0;   // for auto makeup: level before vs after compression
@@ -209,7 +298,8 @@ public:
             for (int c = 0; c < ch; ++c)
             {
                 double d = (double) block.getSample (c, i) * gIn;
-                if (s.detectorHpf) d = scHpf[(size_t) c].process (d);
+                if (s.detectorHpf) d = stress ? scHpf6[(size_t) c].process (d) : scHpf[(size_t) c].process (d);
+                if (s.detectorEmph) d = scEmph[(size_t) c].process (d);
                 det = juce::jmax (det, (float) std::abs (d));
             }
 
@@ -220,8 +310,28 @@ public:
             const float target = staticCurve (juce::Decibels::gainToDecibels (env, -120.0f), slope, knee);
 
             // attack when more reduction is needed, release when less
-            grDb = target < grDb ? aAtk * grDb + (1.0f - aAtk) * target
-                                 : aRel * grDb + (1.0f - aRel) * target;
+            if (opto)
+            {
+                // fast part follows Attack/Release; the memory charges while it's compressing and
+                // holds about half of the reduction on a long tail
+                optoFast = target < optoFast ? aAtk * optoFast + (1.0f - aAtk) * target
+                                             : aRel * optoFast + (1.0f - aRel) * target;
+                optoMem = optoFast < optoMem ? aMemUp * optoMem + (1.0f - aMemUp) * optoFast
+                                             : aMemDn * optoMem + (1.0f - aMemDn) * optoFast;
+                const float want = juce::jmin (optoFast, 0.5f * optoMem);
+                // 1 ms glue so switching in from another ratio can't step
+                grDb += juce::jmin (1.0f, 1000.0f / (float) sr) * (want - grDb);
+            }
+            else if (stress && nuke && target >= grDb)
+            {
+                // log release: starts at 2.5x the knob's speed, slows to 0.4x as the reduction runs out
+                const float left = juce::jmin (1.0f, (target - grDb) / 12.0f);
+                grDb += kRelNuke * (0.4f + 2.1f * left) * (target - grDb);
+            }
+            else
+                grDb = target < grDb ? aAtk * grDb + (1.0f - aAtk) * target
+                                     : aRel * grDb + (1.0f - aRel) * target;
+            if (! opto) { optoFast = grDb; optoMem = 0.0f; }
             minGain = juce::jmin (minGain, grDb);
             gComp[(size_t) i] = juce::Decibels::decibelsToGain (grDb) * gIn;
             for (int c = 0; c < ch; ++c)
@@ -261,6 +371,7 @@ public:
         const int n = nu / factor;
         const int ch = juce::jmin ((int) up.getNumChannels(), nch);
         const float inv = 1.0f / (float) factor;
+        const int col = s.voice == CompVoice::stress && s.colour > 0 ? s.colour + 2 : s.colour;
         for (int c = 0; c < ch; ++c)
         {
             auto* x = up.getChannelPointer ((size_t) c);
@@ -273,7 +384,7 @@ public:
                 {
                     pc += dcmp; po += dout; pm += dmix;
                     const float u = x[i * factor + k];
-                    const float y = colourise (u * pc, s.colour, dc) * po;
+                    const float y = colourise (u * pc, col, dc) * po;
                     x[i * factor + k] = u + pm * (y - u);
                 }
                 pc = gComp[(size_t) i]; po = gOut[(size_t) i]; pm = gMix[(size_t) i];
@@ -307,6 +418,9 @@ private:
     static constexpr float kThresholdDb = -18.0f;    // fixed: Input sets how hard you hit it
     static constexpr float kRatio[kNumRatios] { 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 10.0f, 20.0f, 1000.0f };
     static constexpr float kKnee[kNumRatios]  { 0.0f, 12.0f, 10.0f, 8.0f, 6.0f, 4.0f, 2.0f, 0.0f };   // dB
+    static constexpr float kKneeStress[kNumRatios] { 0.0f, 30.0f, 24.0f, 16.0f, 12.0f, 12.0f, 2.0f, 1.0f };
+    static constexpr int kOptoRatio = 5;        // 10:1
+    static constexpr float kOptoTail = 5.7f;    // 3.5 s Release -> 20 s tail
 
     // Distortion colours. Bounded curves, so they behave at any level:
     //  Dist 2: even-order bend (2nd harmonic). Only the bend is DC-blocked, so the
@@ -321,15 +435,21 @@ private:
         }
         if (mode == 2)
             return x / std::sqrt (1.0f + 1.6f * x * x);   // unity small-signal gain
+        if (mode >= 3)   // STRESS: 3 = DIST 2, 4 = DIST 3
+        {
+            const float xx = x * x, k2 = mode == 3 ? 0.16f : 0.09f, k3 = mode == 3 ? 0.3f : 2.6f;
+            return x / std::sqrt (1.0f + k3 * xx) + (float) dc.process ((double) (k2 * xx / (1.0f + xx)));
+        }
         return x;
     }
 
     double sr = 48000.0;
     int nch = 2, factor = 4;
-    std::array<Biquad, kMaxCh> scHpf, dcBlock;
+    std::array<Biquad, kMaxCh> scHpf, scHpf6, scEmph, dcBlock;
     std::vector<float> gComp, gOut, gMix;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smIn { 1.0f }, smOut { 1.0f };
     juce::SmoothedValue<float> smMix;
+    float optoFast = 0.0f, optoMem = 0.0f;   // STRESS 10:1: the cell's fast part and its memory
     float grDb = 0.0f, env = 0.0f, lastComp = 1.0f, lastOut = 1.0f, lastMix = 0.0f;
     double powIn = 0.0, powOut = 0.0;
     float makeupNow = 0.0f;

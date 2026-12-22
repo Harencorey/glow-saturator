@@ -228,6 +228,19 @@ int main()
                 for (auto* e : drop) x.removeChildElement (e, true);
             });
             check (std::lround (tOld->apvts.getRawParameterValue ("driveType")->load()) == 0, "old session (no drive type) loads as TUBE");
+            {   // circuit voices: new instances get the new circuits, anything older loads as the original ones
+                auto raw = [] (GlowProcessor& pr, const char* id) { return (int) std::lround (pr.apvts.getRawParameterValue (id)->load()); };
+                check (raw (fresh, "wetCompVoice") == 1 && raw (fresh, "dryEqVoice") == 1 && raw (fresh, "magMemory") == 1, "new instance: new circuits on");
+                auto t = oldSession ([&] (juce::XmlElement& x)
+                {
+                    juce::Array<juce::XmlElement*> drop;
+                    for (auto* e : x.getChildWithTagNameIterator ("PARAM"))
+                        if (e->getStringAttribute ("id").endsWith ("Voice") || e->getStringAttribute ("id") == "magMemory") drop.add (e);
+                    for (auto* e : drop) x.removeChildElement (e, true);
+                });
+                check (raw (*t, "wetCompVoice") == 0 && raw (*t, "dryCompVoice") == 0 && raw (*t, "wetEqVoice") == 0 && raw (*t, "dryEqVoice") == 0
+                       && raw (*t, "magMemory") == 0, "old session: every circuit loads as CLASSIC");
+            }
             auto* dtp = fresh.apvts.getParameter ("driveType");
             check (dtp->getText (dtp->convertTo0to1 (3.0f), 20) == "Diode" && dtp->getText (dtp->convertTo0to1 (1.0f), 20) == "Iron"
                    && std::lround (dtp->convertFrom0to1 (1.0f)) == 3, "drive types: Tube / Iron / Tape / Diode");

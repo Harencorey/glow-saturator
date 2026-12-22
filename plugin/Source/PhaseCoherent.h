@@ -112,6 +112,53 @@ namespace Coherent
         return { f.b0, f.b1, f.b2, f.a1, f.a2 };
     }
 
+    //==========================================================================
+    // Analog-matched bells and shelves (after M. Vicanek, "Matched Second Order Digital Filters").
+    // The RBJ designs above squeeze everything towards Nyquist: at 48 kHz a 12 kHz bell comes out
+    // narrow and lopsided and a high shelf never opens up the way the analog one does. These take
+    // the analog poles directly and solve the zeros so the magnitude is exactly the analog
+    // circuit's at DC, at the band's frequency and at Nyquist.
+    // Cuts are the exact inverse of the same boost. The phase-lock trick needs nothing special
+    // from the numerator, so it works on these unchanged.
+    inline Coeffs designMatched (Kind k, double fc, double gainDb, double q, double sr)
+    {
+        const double g = std::abs (gainDb);
+        fc = juce::jlimit (5.0, 0.45 * sr, fc);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double A = std::pow (10.0, g / 40.0), rA = std::sqrt (A);
+        // analog prototype (corner at 1 rad/s): numerator n0 + n1 s + n2 s^2, denominator d0 + d1 s + d2 s^2
+        double n0 = 1, n1 = 0, n2 = 1, d0 = 1, d1 = 0, d2 = 1;
+        if (k == Kind::peak)           { n1 = A / q; d1 = 1.0 / (A * q); }
+        else if (k == Kind::lowShelf)  { n0 = A * A; n1 = A * rA / q; n2 = A; d0 = 1; d1 = rA / q; d2 = A; }
+        else                           { n0 = A; n1 = A * rA / q; n2 = A * A; d0 = A; d1 = rA / q; d2 = 1; }
+
+        const double wn = std::sqrt (d0 / d2) * w0, zeta = d1 / (2.0 * std::sqrt (d0 * d2));
+        const double r = std::exp (-zeta * wn);
+        const double a1 = zeta <= 1.0 ? -2.0 * r * std::cos (std::sqrt (1.0 - zeta * zeta) * wn)
+                                      : -2.0 * r * std::cosh (std::sqrt (zeta * zeta - 1.0) * wn);
+        const double a2 = r * r;
+        double b0 = 1.0, b1 = a1, b2 = a2;
+        if (g >= 1.0e-6)
+        {
+            auto mag2 = [&] (double w)
+            {
+                const double nr = n0 - n2 * w * w, ni = n1 * w, dr = d0 - d2 * w * w, di = d1 * w;
+                return (nr * nr + ni * ni) / (dr * dr + di * di);
+            };
+            auto sq = [] (double x) { return x * x; };
+            const double p1 = sq (std::sin (0.5 * w0)), p0 = 1.0 - p1, p2 = 4.0 * p0 * p1;
+            const double A0 = sq (1.0 + a1 + a2), A1 = sq (1.0 - a1 + a2), A2 = -4.0 * a2;
+            const double B0 = mag2 (0.0) * A0, B1 = mag2 (juce::MathConstants<double>::pi / w0) * A1;
+            const double B2 = (mag2 (1.0) * (A0 * p0 + A1 * p1 + A2 * p2) - B0 * p0 - B1 * p1) / p2;
+            const double sB0 = std::sqrt (B0), sB1 = std::sqrt (B1), W = 0.5 * (sB0 + sB1);
+            b0 = 0.5 * (W + std::sqrt (juce::jmax (0.0, W * W + B2)));
+            b1 = 0.5 * (sB0 - sB1);
+            b2 = -B2 / (4.0 * b0);
+        }
+        if (gainDb >= 0.0) return { b0, b1, b2, a1, a2 };
+        return { 1.0 / b0, a1 / b0, a2 / b0, b1 / b0, b2 / b0 };   // cut = the boost, inverted
+    }
+
     // Magnitude of the full filter in dB (= 2x the prototype), for drawing curves.
     inline double magDb (const Coeffs& c, double freq, double sr)
     {
@@ -161,6 +208,7 @@ namespace Coherent
         void snapNext() { snap = true; }
 
         void setKind (Kind k) { kind = k; }
+        void setMatched (bool on) { if (on != matched) { matched = on; dirty = true; } }   // analog-matched designs
         Kind getKind() const { return kind; }
 
         // Build this block's plan. For the high-pass, 'gainDb' is ignored and 'enabled'
@@ -254,8 +302,9 @@ namespace Coherent
                     if (dirty || seg.fresh || ne (pf, curF) || ne (pq, curQ) || ne (pg, curG) || ne ((double) pe, (double) e) || ne ((double) pen, (double) en))
                     {
                         const double qEff = curQ * std::pow (10.0, (double) e);
-                        coeffs = designHalf (kind, curF, gEff, qEff, sr);
-                        coeffsMin = designFull (kind, curF, gEff, qEff, sr);
+                        const bool mt = matched && ! isHighPass (kind);
+                        coeffs = mt ? designMatched (kind, curF, 0.5 * gEff, qEff, sr) : designHalf (kind, curF, gEff, qEff, sr);
+                        coeffsMin = mt ? designMatched (kind, curF, gEff, qEff, sr) : designFull (kind, curF, gEff, qEff, sr);
                         dirty = false;
                     }
                     seg.c = coeffs;
@@ -273,8 +322,9 @@ namespace Coherent
         }
 
         // Full-response helper for the UI: magnitude in dB of the settled filter.
-        static double responseDb (Kind k, double fc, double gainDb, double q, double freq, double sr)
+        static double responseDb (Kind k, double fc, double gainDb, double q, double freq, double sr, bool matched = false)
         {
+            if (matched && ! isHighPass (k)) return magDb (designMatched (k, fc, 0.5 * gainDb, q, sr), freq, sr);
             if (k == Kind::highPass6) return 0.5 * magDb (designFull (k, fc, gainDb, q, sr), freq, sr);   // magDb is 2x
             return magDb (designHalf (k, fc, gainDb, q, sr), freq, sr);
         }
@@ -295,7 +345,7 @@ namespace Coherent
         float dE = 0.1f, dEn = 0.03f, dM = 0.03f;
         double curF = 1000.0, curQ = 0.7, curG = 0.0, gEff = 0.0;
         float e = 0.0f, en = 0.0f, m = 0.0f, kc = 1.0f, dK = 0.02f;   // kc: phase-locked amount
-        bool active = false, snap = true, dirty = true;
+        bool active = false, snap = true, dirty = true, matched = false;
         Coeffs coeffs, coeffsMin;
     };
 

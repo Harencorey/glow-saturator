@@ -9,6 +9,7 @@ GlowProcessor::GlowProcessor()
 {
     pDrive = apvts.getRawParameterValue ("drive");
     pDriveType = apvts.getRawParameterValue ("driveType");
+    pMagMemory = apvts.getRawParameterValue ("magMemory");
     pEven = apvts.getRawParameterValue ("even");
     pOdd = apvts.getRawParameterValue ("odd");
     pDensity = apvts.getRawParameterValue ("density");
@@ -53,6 +54,9 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
     mix = get ("CompMix");
     compAuto = get ("CompAuto");
     compFirst = get ("CompFirst");
+    eqVoice = get ("EqVoice");
+    compVoice = get ("CompVoice");
+    compEmph = get ("CompEmph");
 }
 
 void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
@@ -77,6 +81,9 @@ void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
     st.comp.mix = mix->load();
     st.comp.autoMakeup = compAuto->load() > 0.5f;
     st.compFirst = compFirst->load() > 0.5f;
+    st.eq.voice = (int) std::lround (eqVoice->load());
+    st.comp.voice = (int) std::lround (compVoice->load());
+    st.comp.detectorEmph = compEmph->load() > 0.5f;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout()
@@ -211,6 +218,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
         l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompAuto", 1 }, P + "Comp Auto Makeup", true));   // on for new instances
         addFloat (l, id ("CompMix").c_str(), (P + "Comp Mix").toRawUTF8(), { 0.0f, 100.0f, 0.1f }, 100.0f, pct);
     }
+    // circuit voices (at the end, so the older parameters keep their positions). New instances
+    // start on the new circuits; anything saved before they existed loads as CLASSIC.
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "magMemory", 1 }, "Magnetic Memory", true));
+    for (const String p : { "dry", "wet" })
+    {
+        const String P = p == "dry" ? "Dry " : "Wet ";
+        StringArray ev, cv;
+        for (auto* n : EqVoice::names) ev.add (n);
+        for (auto* n : CompVoice::names) cv.add (n);
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "EqVoice", 1 }, P + "EQ Voice", ev, (int) EqVoice::open));
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "CompVoice", 1 }, P + "Comp Voice", cv, (int) CompVoice::stress));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompEmph", 1 }, P + "Comp Detector Emphasis", false));
+    }
     return l;
 }
 
@@ -268,6 +288,7 @@ void GlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
 
     GlowDSP::Params p;
     p.drive = pDrive->load();
+    p.magMemory = pMagMemory->load() > 0.5f;
     p.type = juce::jlimit (0, 3, (int) std::lround (pDriveType->load()));
     p.even = pEven->load();
     p.odd = pOdd->load();
@@ -373,6 +394,9 @@ void GlowProcessor::upgradeLegacyValues (std::map<juce::String, float>& v)
     }
     // the auto switches are on for new instances; a session saved before one existed had it off
     for (auto id : { "autoGain", "dryCompAuto", "wetCompAuto" })
+        if (v.find (id) == v.end()) v[id] = 0.0f;
+    // the circuits as they were before the voices existed
+    for (auto id : { "magMemory", "dryEqVoice", "wetEqVoice", "dryCompVoice", "wetCompVoice" })
         if (v.find (id) == v.end()) v[id] = 0.0f;
     // the old 12/24 slope switch -> the 4-way slope (12 -> index 1, 24 -> index 2)
     if (auto it = v.find ("hpfSlope"); it != v.end())
