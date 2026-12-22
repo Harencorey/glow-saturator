@@ -63,6 +63,8 @@ int main (int argc, char** argv)
             if (k2 == "DA" && b >= 0 && b < nb)      { st.eq.dynAttack[b] = v; return true; }
             if (k2 == "DL" && b >= 0 && b < nb)      { st.eq.dynRelease[b] = v; return true; }
             if (k2 == "DX" && b >= 0 && b < nb)      { st.eq.dynExt[b] = v > 0.5f; return true; }
+            if (k2 == "DS" && b >= 0 && b < nb)      { st.eq.dynSpectral[b] = v > 0.5f; return true; }   // spectral on, sensitivity
+            if (k2 == "DN" && b >= 0 && b < nb)      { st.eq.dynSens[b] = v; return true; }
             if (k == "Ext")                          { st.comp.extKey = v > 0.5f; return true; }
             if      (k == "Level")  st.levelDb = v;
             else if (k == "Eq")     st.eq.on = v > 0.5f;

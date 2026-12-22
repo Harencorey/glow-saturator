@@ -100,6 +100,27 @@ int main()
         good = good && picked == -99 && count() == 8;   // full: nothing happens
         for (int b = 0; b < 8; ++b) c.removeBand (b);
         good = good && count() == 0 && picked == -1;
+        {   // a real double-click (two presses) on empty graph, then on a resting hint dot: both add a point there
+            auto dbl = [&c] (juce::Point<float> pos)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                for (int clicks = 1; clicks <= 2; ++clicks)
+                {
+                    const juce::MouseEvent ev (juce::Desktop::getInstance().getMainMouseSource(), pos, juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                               &c, &c, now, pos, now, clicks, false);
+                    c.mouseDown (ev);
+                    if (clicks == 2) c.mouseDoubleClick (ev);
+                    c.mouseUp (ev);
+                    c.refresh();
+                }
+            };
+            dbl ({ 610.0f, 330.0f });
+            good = good && count() == 1 && c.pointOf (picked).getDistanceFrom ({ 610.0f, 330.0f }) < 1.5f;
+            const auto hint = c.pointOf (3);
+            dbl (hint);
+            const auto e = c.read();
+            good = good && e.bandOn[3];   // (it used to switch the resting band off instead)
+        }
         std::printf ("EQ window: 8 points added where clicked, a 9th ignored, all removed  %s\n", good ? "OK" : "FAIL");
         ok &= good;
     }

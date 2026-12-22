@@ -11,21 +11,23 @@ int main (int argc, char** argv)
     p.setRateAndBufferSizeDetails (48000.0, 512);
     p.prepareToPlay (48000.0, 512);
     auto set = [&p] (const char* id, float v) { auto* rp = p.apvts.getParameter (id); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); };
-    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 1); set ("wetEqLowShelf", 0); set ("wetEqFreq1", 60); set ("wetEqDynRange1", -9); set ("wetEqDynExt1", 1); set ("wetEqGain4", 4); set ("wetEqGain3", 5); set ("wetEqDynRange3", -8); set ("wetEqDynThresh3", -45); set ("wetEqQ3", 1.4f);
+    set ("driveType", 2); set ("wetEqOn", 1); set ("wetEqVoice", 1); set ("wetEqLowShelf", 0); set ("wetEqFreq1", 60); set ("wetEqDynRange1", -9); set ("wetEqDynExt1", 1); set ("wetEqGain4", 4); set ("wetEqGain3", 0); set ("wetEqDynRange3", -8); set ("wetEqDynSpectral3", 1); set ("wetEqDynRange3", -12); set ("wetEqDynSens3", 60); set ("wetEqFreq3", 2800); set ("wetEqQ3", 0.6f);
     set ("wetEqBand5On", 1); set ("wetEqFreq5", 220); set ("wetEqGain5", -4); set ("wetCompExt", 1); set ("wetCompOn", 1);
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     auto* glow = dynamic_cast<GlowEditor*> (ed.get());
     auto shot = [&] (const char* name)
     {
         // a bass-ish noise, with a 60 Hz "kick" on the sidechain
-        juce::Random rnd (3); juce::MidiBuffer m; float lp = 0.0f; double ph = 0.0;
+        juce::Random rnd (3); juce::MidiBuffer m; float lp = 0.0f; double ph = 0.0, rp1 = 0.0, rp2 = 0.0;
         for (int k = 0; k < 60; ++k)
         {
             juce::AudioBuffer<float> b (4, 512);
             for (int i = 0; i < 512; ++i)
             {
                 lp += 0.03f * (rnd.nextFloat() * 2.0f - 1.0f - lp); ph += 60.0 / 48000.0;
-                b.setSample (0, i, lp); b.setSample (1, i, lp);
+                rp1 += 1800.0 / 48000.0; rp2 += 3900.0 / 48000.0;
+                const float v = lp + 0.06f * (float) (std::sin (juce::MathConstants<double>::twoPi * rp1) + std::sin (juce::MathConstants<double>::twoPi * rp2));
+                b.setSample (0, i, v); b.setSample (1, i, v);
                 const float kick = 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * ph);
                 b.setSample (2, i, kick); b.setSample (3, i, kick);
             }
@@ -39,6 +41,8 @@ int main (int argc, char** argv)
     shot ("ui_main.png");
     if (argc > 2) { set ("wetEqLowShelf", 1); for (auto* id : { "wetEqGain1", "wetEqGain3", "wetEqGain4", "wetEqGain5", "wetEqDynRange1", "wetEqBand5On" }) set (id, 0); }   // empty EQ
     glow->togglePanel ("wet", ModuleIcon::Kind::eq);   shot ("ui_eq.png");
+    set ("wetEqDynRange1", 0); set ("wetEqGain5", 0); set ("wetEqBand5On", 0);   // reopen on the spectral band
+    glow->togglePanel ("wet", ModuleIcon::Kind::eq); glow->togglePanel ("wet", ModuleIcon::Kind::eq); shot ("ui_spectral.png");
     glow->togglePanel ("wet", ModuleIcon::Kind::comp); shot ("ui_comp.png");
     return 0;
 }

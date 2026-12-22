@@ -46,6 +46,8 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
         dA[b] = get ("EqDynAttack" + juce::String (b + 1));
         dRel[b] = get ("EqDynRelease" + juce::String (b + 1));
         dX[b] = get ("EqDynExt" + juce::String (b + 1));
+        dS[b] = get ("EqDynSpectral" + juce::String (b + 1));
+        dN[b] = get ("EqDynSens" + juce::String (b + 1));
     }
     lowShelf = get ("EqLowShelf");
     highShelf = get ("EqHighShelf");
@@ -77,6 +79,8 @@ void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
         st.eq.dynRange[b] = dR[b]->load(); st.eq.dynThresh[b] = dT[b]->load();
         st.eq.dynAttack[b] = dA[b]->load(); st.eq.dynRelease[b] = dRel[b]->load();
         st.eq.dynExt[b] = dX[b]->load() > 0.5f;
+        st.eq.dynSpectral[b] = dS[b]->load() > 0.5f;
+        st.eq.dynSens[b] = dN[b]->load();
     }
     st.eq.lowShelf = lowShelf->load() > 0.5f;
     st.eq.highShelf = highShelf->load() > 0.5f;
@@ -264,6 +268,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
             addFloat (l, id ("EqDynAttack" + n), B + " Dyn Attack", da, def.dynAttack[b], ms);
             addFloat (l, id ("EqDynRelease" + n), B + " Dyn Release", dr, def.dynRelease[b], ms);
             l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynExt" + n, 1 }, B + " Dyn Sidechain", false));
+            l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynSpectral" + n, 1 }, B + " Spectral", false));
+            addFloat (l, id ("EqDynSens" + n), B + " Spectral Sensitivity", { 0.0f, 100.0f, 0.1f }, def.dynSens[b], pct);
         }
     }
     return l;

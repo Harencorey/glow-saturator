@@ -2,6 +2,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "Biquad.h"
 #include "PhaseCoherent.h"
+#include "Spectral.h"
 
 #ifndef GLOW_STRIP_OS_MAXQ
  #define GLOW_STRIP_OS_MAXQ false   // lighter filters: lower latency for the colour stage
@@ -28,6 +29,10 @@ struct EqSettings
     float dynAttack[kBands] { 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f };                   // ms
     float dynRelease[kBands] { 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f };   // ms
     bool dynExt[kBands] {};   // key: this path's own signal, or the external sidechain
+    // spectral: instead of moving the whole band, cut only the resonances inside it (see Spectral.h).
+    // dynRange is then the deepest cut (its sign doesn't matter) and dynSens replaces the threshold.
+    bool dynSpectral[kBands] {};
+    float dynSens[kBands] { 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f };   // 0..100
     int voice = 0;           // EqVoice: CLASSIC (up to v0.1.x), OPEN, PUNCH, PASSIVE
 };
 
@@ -94,10 +99,11 @@ public:
         sr = sampleRate;
         for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (b, true, true));
         for (auto& d : dyn) { d.seg.assign ((size_t) (maxBlock / Coherent::Stage::kSeg + 2), 0.0f); }
+        spectral.prepare (sr, maxBlock);
         reset();
     }
 
-    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); for (auto& d : dyn) d.reset(); }
+    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); for (auto& d : dyn) d.reset(); spectral.reset(); }
     void snap() { for (auto& st : stages) st.snapNext(); }
 
     // Dynamic EQ: works out every band's extra gain for this block, one value per 32 samples.
@@ -110,7 +116,7 @@ public:
         for (int b = 0; b < EqSettings::kBands; ++b)
         {
             auto& d = dyn[(size_t) b];
-            const float range = s.on && allowed && s.bandOn[b] ? s.dynRange[b] : 0.0f;
+            const float range = s.on && allowed && s.bandOn[b] && ! s.dynSpectral[b] ? s.dynRange[b] : 0.0f;
             const bool wanted = std::abs (range) >= 0.05f;
             d.live = wanted || std::abs (d.now) > 0.01f;
             if (! d.live) { if (std::abs (d.now) > 0.0f || d.env > 0.0f) d.reset(); d.meter.store (0.0f); continue; }
@@ -149,7 +155,18 @@ public:
             }
             d.meter.store (d.now);
         }
+
+        std::array<SpectralSuppressor::Band, EqSettings::kBands> sp;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            const auto k = kindFor (b, s.lowShelf, s.highShelf);
+            sp[(size_t) b] = { s.on && allowed && s.bandOn[b] && s.dynSpectral[b] && std::abs (s.dynRange[b]) >= 0.05f, s.dynExt[b],
+                               k == Coherent::Kind::lowShelf ? 1 : k == Coherent::Kind::highShelf ? 2 : 0,
+                               s.freq[b], s.q[b], std::abs (s.dynRange[b]), s.dynSens[b], s.dynAttack[b], s.dynRelease[b] };
+        }
+        spectral.detect (sp, own, ext);
     }
+    float spectralCutDb (int node) const { return spectral.nodeCutDb (node); }   // UI
 
     float dynGainDb (int b) const { return dyn[(size_t) b].meter.load(); }   // UI: what the dynamics are adding right now
 
@@ -179,6 +196,7 @@ public:
     {
         for (int b = 0; b < EqVoice::kStages; ++b)
             if (stages[(size_t) b].busy()) main[(size_t) b].process (stages[(size_t) b], block);
+        spectral.process (block);
     }
 
     // the other path: this EQ's all-passes (state lives here, one set per EQ)
@@ -195,7 +213,7 @@ public:
             if (stages[(size_t) b].busy()) comp2[(size_t) b].process (stages[(size_t) b], block);
     }
     void resetKeepAllpass() { for (auto& a : comp2) a.reset(); }
-    void resetMain() { for (auto& m : main) m.reset(); }
+    void resetMain() { for (auto& m : main) m.reset(); spectral.resetFilters(); }
     void resetAllpass() { for (auto& a : comp) a.reset(); }
 
     // One band's own response at n frequencies, added to out[] (band 1 includes PASSIVE's companion).
@@ -246,6 +264,7 @@ private:
         void reset() { for (auto& b : bp) b.reset(); env = now = 0.0f; }
     };
     std::array<Dyn, EqSettings::kBands> dyn;
+    SpectralSuppressor spectral;
 
     double sr = 48000.0;
     std::array<Coherent::Stage, EqVoice::kStages> stages;
@@ -633,6 +652,7 @@ public:
     }
     SpectrumTap tapPre, tapPost;
     float dynGainDb (int b) const { return eq.dynGainDb (b); }
+    float spectralCutDb (int node) const { return eq.spectralCutDb (node); }
 
     // Step 2: the audio. 'other' is the opposite path's strip (for its EQ all-passes).
     void process (juce::dsp::AudioBlock<float>& block, const Settings& s, ChannelStrip& other, const juce::dsp::AudioBlock<float>* sc)

@@ -540,6 +540,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
                      &proc.strip (prefix == "wet").tapPre, &proc.strip (prefix == "wet").tapPost, &proc.sidechainTap(),
                      proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0,
                      [this, prefix] (int b) { return proc.strip (prefix == "wet").dynGainDb (b); },
+                     [this, prefix] (int k) { return proc.strip (prefix == "wet").spectralCutDb (k); },
                      [this] { return proc.hasSidechain(); }, &proc.showAnalyser });
     else
         panel = std::make_unique<CompPanel> (proc.apvts, prefix, name, [this, prefix]

@@ -69,6 +69,9 @@ public:
                                                { "wetEqDynRange1", -9 }, { "wetEqDynThresh1", -30 }, { "wetEqDynAttack1", 2 }, { "wetEqDynRelease1", 110 },
                                                { "wetEqDynExt1", 1 }, { "wetCompOn", 1 }, { "wetCompExt", 1 }, { "wetCompInput", -6 }, { "wetCompRatio", 1 },
                                                { "wetCompAttack", 2 }, { "wetCompRelease", 110 } } },
+            // spectral bands: only what rings gets cut, the rest of the band is left alone
+            { "Smooth Harshness (Spectral)", { { "drive", 20 }, { "wetEqOn", 1 }, { "wetEqFreq3", 3500 }, { "wetEqQ3", 0.6f }, { "wetEqDynRange3", -8 },
+                                               { "wetEqDynSpectral3", 1 }, { "wetEqDynSens3", 55 }, { "wetEqDynAttack3", 5 }, { "wetEqDynRelease3", 80 } } },
             // the other drive types (driveType: 1 Iron, 2 Tape, 3 Diode)
             { "Iron Console Bus", { { "driveType", 1 }, { "drive", 40 }, { "density", 50 }, { "autoGain", 1 } } },
             { "Tape Glue", { { "driveType", 2 }, { "drive", 45 }, { "density", 45 }, { "autoGain", 1 } } },

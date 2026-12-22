@@ -323,6 +323,7 @@ public:
     // Dragging is relative, so pressing/releasing a modifier mid-drag never makes the point jump.
     std::function<void (int)> onSelect;          // a band was clicked (or added)
     std::function<float (int)> dynNow;           // live dynamic gain of a band, dB
+    std::function<float (int)> specNow;          // live spectral cut at each of the suppressor's nodes, dB
     int selected = -1;                           // drawn with a ring
     bool clean = false;                          // the EQ drawer: big graph, a colour per band (the pre-sat EQ keeps its look)
 
@@ -457,6 +458,12 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         const int b = hitBand (e.position);
+        if (clean && b >= 0 && b < 4 && ! working (read(), b))   // a resting hint dot counts as empty space
+        {
+            mouseUp (e);
+            addBand (e.position);
+            return;
+        }
         if (b < 0) { addBand (e.position); return; }
         if (b == kHp)   // HPF point: double-click = Off
         {
@@ -497,6 +504,8 @@ public:
         {
             const juce::String n (b + 1);
             e.dynRange[b] = v ("EqDynRange" + n);
+            e.dynSpectral[b] = v ("EqDynSpectral" + n) > 0.5f;
+            if (e.dynSpectral[b]) e.dynRange[b] = -std::abs (e.dynRange[b]);   // spectral bands only ever cut
             e.freq[b] = v ("EqFreq" + n, e.freq[b]); e.gain[b] = v ("EqGain" + n); e.q[b] = v ("EqQ" + n, 0.7f);
         }
         e.voice = (int) std::lround (v ("EqVoice"));
@@ -534,7 +543,7 @@ public:
         bool same = e.on == shown.on && e.voice == shown.voice && e.lowShelf == shown.lowShelf && e.highShelf == shown.highShelf;
         for (int b = 0; b < EqSettings::kBands && same; ++b)
             same = e.bandOn[b] == shown.bandOn[b] && std::abs (e.freq[b] - shown.freq[b]) < 1.0e-3f && std::abs (e.gain[b] - shown.gain[b]) < 1.0e-4f
-                   && std::abs (e.q[b] - shown.q[b]) < 1.0e-4f && std::abs (e.dynRange[b] - shown.dynRange[b]) < 1.0e-3f;
+                   && std::abs (e.q[b] - shown.q[b]) < 1.0e-4f && std::abs (e.dynRange[b] - shown.dynRange[b]) < 1.0e-3f && e.dynSpectral[b] == shown.dynSpectral[b];
         if (hpfParam != nullptr)
         {
             const float h = hpfHz(), sl = slopeP != nullptr ? slopeP->load() : 1.0f,
@@ -546,6 +555,11 @@ public:
         {
             const float d = dynNow && e.on ? dynNow (b) : 0.0f;
             if (std::abs (d - shownDyn[b]) > 0.02f) { shownDyn[b] = d; same = false; }
+        }
+        for (int k = 0; k < SpectralSuppressor::kNodes; ++k)
+        {
+            const float d = specNow && e.on ? specNow (k) : 0.0f;
+            if (std::abs (d - shownSpec[k]) > 0.05f || (d >= 0.0f && shownSpec[k] < 0.0f)) { shownSpec[k] = d; same = false; }
         }
         if (pre != nullptr)
         {
@@ -891,13 +905,34 @@ private:
             {
                 juce::Path reach;
                 lineOf (c, true, reach); lineOf (e, false, reach, true); reach.closeSubPath();
-                g.setColour (col.withAlpha ((hot ? 0.42f : 0.26f) * dim));
+                // (a spectral band only reaches down in places, so its area is fainter)
+                g.setColour (col.withAlpha ((hot ? 0.42f : 0.26f) * dim * (shown.dynSpectral[b] ? 0.45f : 1.0f)));
                 g.fillPath (reach);
             }
             juce::Path edge;
             lineOf (dyn ? e : c, true, edge);
             g.setColour (col.withAlpha ((hot ? 0.8f : 0.4f) * dim));
             g.strokePath (edge, juce::PathStrokeType (1.0f));
+        }
+        // spectral cuts: hang them off the live curve, and show them on their own from the 0 line
+        Curve spec {};
+        bool cutting = false;
+        for (int i = 0; i < N; ++i)
+        {
+            const double at = std::log2 (f[(size_t) i] / 20.0) * SpectralSuppressor::kPerOct;
+            const int k = juce::jlimit (0, SpectralSuppressor::kNodes - 2, (int) at);
+            const float t = (float) juce::jlimit (0.0, 1.0, at - k);
+            spec[(size_t) i] = shownSpec[k] + t * (shownSpec[k + 1] - shownSpec[k]);
+            cutting = cutting || spec[(size_t) i] < -0.1f;
+            livec[(size_t) i] += spec[(size_t) i];
+        }
+        if (cutting && shown.on)
+        {
+            moving = true;
+            juce::Path teeth;
+            lineOf (spec, true, teeth); lineOf (flat, false, teeth, true); teeth.closeSubPath();
+            g.setColour (L::yellow.withAlpha (0.30f));
+            g.fillPath (teeth);
         }
         juce::Path sum;
         lineOf (moving ? livec : total, true, sum);
@@ -1051,6 +1086,7 @@ private:
     juce::RangedAudioParameter* bandOnParam[EqSettings::kBands] {};
     juce::RangedAudioParameter* rangeParam[EqSettings::kBands] {};
     float shownDyn[EqSettings::kBands] {};
+    float shownSpec[SpectralSuppressor::kNodes] {};
     Spectrum preFft, postFft, scFft;
     SpectrumTap* pre = nullptr, * post = nullptr, * side = nullptr;
     double sampleRate = 48000.0;
@@ -1093,7 +1129,7 @@ public:
     {
         SpectrumTap* pre, * post, * sidechain;
         double sampleRate;
-        std::function<float (int)> dynGain;
+        std::function<float (int)> dynGain, spectralCut;
         std::function<bool()> hasSidechain;
         bool* showAnalyser;
     };
@@ -1115,6 +1151,7 @@ public:
                           "Hold Shift while dragging: solo that band. Double-click a point: bypass it. Option-double-click: gain to 0. Right-click a point: remove it.");
         curve.onSelect = [this] (int b) { select (b); };
         curve.dynNow = live.dynGain;
+        curve.specNow = live.spectralCut;
 
         analyser.setButtonText ("ANALYSER");
         analyser.setClickingTogglesState (true);
@@ -1124,20 +1161,16 @@ public:
         addAndMakeVisible (analyser);
 
         addChildComponent (strip);
-        for (auto* b : { &prev, &next, &dynamic, &remove }) strip.addAndMakeVisible (b);
+        for (auto* b : { &prev, &next, &dynamic, &spectral, &remove }) strip.addAndMakeVisible (b);
         prev.setTooltip ("Previous band"); next.setTooltip ("Next band");
         prev.onClick = [this] { step (-1); }; next.onClick = [this] { step (1); };
         remove.setTooltip ("Remove this band");
         remove.onClick = [this] { if (sel >= 0) curve.removeBand (sel); };
         dynamic.setTooltip ("Make this band dynamic: it moves only when that part of the sound gets loud. Opens Range, Threshold, Attack and Release.");
-        dynamic.onClick = [this]
-        {
-            if (sel < 0) return;
-            auto* rp = state.getParameter (p + "EqDynRange" + juce::String (sel + 1));
-            if (isDynamic()) { lastRange[sel] = rp->convertFrom0to1 (rp->getValue()); EqCurve::gesture (rp, 0.0f); }
-            else EqCurve::gesture (rp, lastRange[sel]);
-            layoutStrip();
-        };
+        spectral.setTooltip ("Spectral suppressor: finds the frequencies inside this band that stick out (rings, harshness, whistles) and cuts only those, "
+                             "leaving the rest of the band alone. Range = deepest cut, Sensitivity = how little it takes. The band's shape sets where it may work.");
+        dynamic.onClick = [this] { setMode (isDynamic() && ! isSpectral() ? 0 : 1); };
+        spectral.onClick = [this] { setMode (isSpectral() ? 0 : 2); };
         applyAnalyser();
         const auto e = curve.read();   // open on the first band that's doing something
         for (int b = 0; b < EqSettings::kBands && sel < 0; ++b) if (EqCurve::working (e, b)) select (b);
@@ -1148,7 +1181,7 @@ public:
     {
         curve.refresh();
         if (sel < 0) return;
-        if (isDynamic() != stripDynamic) layoutStrip();
+        if (isDynamic() != stripDynamic || isSpectral() != stripSpectral) layoutStrip();
         const bool lost = ext.button.getToggleState() && ! live.hasSidechain();
         ext.button.setButtonText (lost ? "NO INPUT" : "SIDECHAIN");
         dodge();
@@ -1161,7 +1194,7 @@ public:
         curve.selected = b;
         strip.setVisible (b >= 0);
         // let go of the old band's parameters before the knobs move
-        for (auto* k : { &freq, &gain, &q, &range, &thresh, &attack, &release }) k->attach.reset();
+        for (auto* k : { &freq, &gain, &q, &range, &thresh, &sens, &attack, &release }) k->attach.reset();
         ext.attach.reset(); shelf.attach.reset(); power.attach.reset();
         if (b < 0) { curve.repaint(); return; }
 
@@ -1174,6 +1207,7 @@ public:
         q.setup (strip, state, p + "EqQ" + n, "Q", def.q[b], 10.0f);
         range.setup (strip, state, p + "EqDynRange" + n, "RANGE", 0.0, 10.0f);
         thresh.setup (strip, state, p + "EqDynThresh" + n, "THRESHOLD", def.dynThresh[b], 10.0f);
+        sens.setup (strip, state, p + "EqDynSens" + n, "SENSITIVITY", 50.0, 10.0f);
         attack.setup (strip, state, p + "EqDynAttack" + n, "ATTACK", def.dynAttack[b], 10.0f);
         release.setup (strip, state, p + "EqDynRelease" + n, "RELEASE", def.dynRelease[b], 10.0f);
         ext.setup (strip, state, p + "EqDynExt" + n, "SIDECHAIN");
@@ -1184,6 +1218,7 @@ public:
         q.tip (B + "width: low Q = broad, high Q = narrow");
         range.tip (B + "how far it moves when that part of the sound gets loud: down = it ducks, up = it expands");
         thresh.tip (B + "how loud that part of the spectrum has to get before the band starts moving");
+        sens.tip (B + "how little a frequency has to stick out from its surroundings before it gets cut. Low = only what really rings, high = nearly everything.");
         attack.tip (B + "how fast it moves");
         release.tip (B + "how fast it comes back");
         power.button.setTooltip (B + "in or out");
@@ -1224,6 +1259,20 @@ private:
 
     bool isDynamic() const { return sel >= 0 && std::abs (state.getRawParameterValue (p + "EqDynRange" + juce::String (sel + 1))->load()) > 0.05f; }
 
+    bool isSpectral() const { return isDynamic() && state.getRawParameterValue (p + "EqDynSpectral" + juce::String (sel + 1))->load() > 0.5f; }
+
+    void setMode (int m)   // 0 = static, 1 = dynamic (the whole band moves), 2 = spectral
+    {
+        if (sel < 0) return;
+        auto* rp = state.getParameter (p + "EqDynRange" + juce::String (sel + 1));
+        auto* sp = state.getParameter (p + "EqDynSpectral" + juce::String (sel + 1));
+        const float now = rp->convertFrom0to1 (rp->getValue());
+        if (std::abs (now) > 0.05f) lastRange[sel] = now;
+        EqCurve::gesture (sp, m == 2 ? 1.0f : 0.0f);
+        EqCurve::gesture (rp, m == 0 ? 0.0f : m == 2 ? -std::abs (lastRange[sel]) : lastRange[sel]);
+        layoutStrip();
+    }
+
     void step (int dir)
     {
         const auto e = curve.read();
@@ -1237,7 +1286,7 @@ private:
     void layoutStrip()
     {
         if (sel < 0 || curve.getWidth() <= 0) return;
-        const bool dyn = stripDynamic = isDynamic();
+        const bool dyn = stripDynamic = isDynamic(), spec = stripSpectral = isSpectral();
         constexpr int H = 116, kw = 78;
         const int W = 108 + 3 * kw + 112 + (dyn ? 4 * kw : 0) + 28;
         strip.setSize (W, H);
@@ -1247,11 +1296,16 @@ private:
         shelf.button.setVisible (canShelf); shelf.button.setBounds (12, 76, 92, 24);
         int x = 110;
         for (auto* k : { &freq, &gain, &q }) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
-        dynamic.setBounds (x + 6, 46, 98, 24);
-        dynamic.setToggleState (dyn, juce::dontSendNotification);
+        dynamic.setBounds (x + 6, 14, 98, 24);
+        spectral.setBounds (x + 6, 45, 98, 24);
+        dynamic.setToggleState (dyn && ! spec, juce::dontSendNotification);
+        spectral.setToggleState (spec, juce::dontSendNotification);
         ext.button.setVisible (dyn); ext.button.setBounds (x + 6, 76, 98, 24);
         x += 112;
-        for (auto* k : { &range, &thresh, &attack, &release })
+        auto* second = spec ? &sens : &thresh;
+        auto* unused = spec ? &thresh : &sens;
+        unused->slider.setVisible (false); unused->label.setVisible (false);
+        for (auto* k : { &range, second, &attack, &release })
         {
             k->slider.setVisible (dyn); k->label.setVisible (dyn);
             if (dyn) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
@@ -1294,12 +1348,12 @@ private:
     ChoiceButtons voice;
     juce::TextButton analyser;
     Strip strip;
-    juce::TextButton prev { "<" }, next { ">" }, dynamic { "DYNAMIC" }, remove { "x" };
-    Knob freq, gain, q, range, thresh, attack, release;
+    juce::TextButton prev { "<" }, next { ">" }, dynamic { "DYNAMIC" }, spectral { "SPECTRAL" }, remove { "x" };
+    Knob freq, gain, q, range, thresh, sens, attack, release;
     ToggleParam ext, shelf, power;
     float lastRange[EqSettings::kBands] { -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f };
     int sel = -1;
-    bool stripDynamic = false, atTop = false;
+    bool stripDynamic = false, stripSpectral = false, atTop = false;
 };
 
 //==============================================================================
