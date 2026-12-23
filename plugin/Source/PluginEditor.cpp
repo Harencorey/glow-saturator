@@ -492,6 +492,11 @@ GlowEditor::~GlowEditor()
     PopupMenu::dismissAllActiveMenus();   // the size menu, if it's open
     stopTimer();
     panel.reset();
+    // solo and mute are for listening through this window only: closing it lets go of them all,
+    // a Shift-drag that never saw its mouse-up included
+    preCurve.onSolo = nullptr;
+    proc.setEqMutes (0, 0);
+    proc.setEqSolo (0, -1);
     setLookAndFeel (nullptr);
 }
 
@@ -538,7 +543,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
     if (kind == ModuleIcon::Kind::eq)
         panel = std::make_unique<EqPanel> (proc.apvts, prefix, name, EqPanel::Live {
                      &proc.strip (prefix == "wet").tapPre, &proc.strip (prefix == "wet").tapPost, &proc.sidechainTap(),
-                     proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0,
+                     [this] { return proc.getSampleRate(); },
                      [this, prefix] (int b) { return proc.strip (prefix == "wet").dynGainDb (b); },
                      [this, prefix] (int k) { return proc.strip (prefix == "wet").spectralCutDb (k); },
                      [this] { return proc.hasSidechain(); }, &proc.showAnalyser });

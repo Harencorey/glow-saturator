@@ -354,9 +354,12 @@ public:
     void setAnalyser (SpectrumTap* before, SpectrumTap* after, SpectrumTap* sidechain, double sr)
     {
         pre = before; post = after; side = sidechain; sampleRate = sr;
+        for (auto* t : { pre, post, side }) if (t != nullptr) t->pull ([] (float) {});   // (nothing left from the old rate)
         for (auto* f : { &preFft, &postFft, &scFft }) f->clear();
         repaint();
     }
+
+    double analyserRate() const { return sampleRate; }
 
     // bands 5-8 only exist once they've been added
     static bool exists (const EqSettings& e, int b)
@@ -1178,7 +1181,7 @@ public:
     struct Live
     {
         SpectrumTap* pre, * post, * sidechain;
-        double sampleRate;
+        std::function<double()> sampleRate;   // asked on every refresh: the host may change it while the window is open
         std::function<float (int)> dynGain, spectralCut;
         std::function<bool()> hasSidechain;
         bool* showAnalyser;
@@ -1247,8 +1250,11 @@ public:
 
     void setMuteHandler (std::function<void (int)> f) override { onMutes = std::move (f); }
 
+    double analyserRate() const { return curve.analyserRate(); }
+
     void refresh() override
     {
+        if (std::abs (hostRate() - curve.analyserRate()) > 0.01) applyAnalyser();
         curve.refresh();
         const auto e = curve.read();
         // a band that's gone (deleted, undo, a preset) can't stay soloed or muted
@@ -1480,12 +1486,13 @@ private:
     }
 
     void tapsOn (bool on) { for (auto* t : { live.pre, live.post, live.sidechain }) t->setOn (on); }
+    double hostRate() const { const double r = live.sampleRate ? live.sampleRate() : 0.0; return r > 0.0 ? r : 48000.0; }
     void applyAnalyser()
     {
         const bool on = *live.showAnalyser;
         tapsOn (on);
-        if (on) curve.setAnalyser (live.pre, live.post, live.sidechain, live.sampleRate);
-        else curve.setAnalyser (nullptr, nullptr, nullptr, live.sampleRate);
+        if (on) curve.setAnalyser (live.pre, live.post, live.sidechain, hostRate());
+        else curve.setAnalyser (nullptr, nullptr, nullptr, hostRate());
     }
 
     juce::AudioProcessorValueTreeState& state;
