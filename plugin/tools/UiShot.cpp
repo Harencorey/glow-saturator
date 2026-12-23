@@ -41,8 +41,12 @@ int main (int argc, char** argv)
     shot ("ui_main.png");
     if (argc > 2) { set ("wetEqLowShelf", 1); for (auto* id : { "wetEqGain1", "wetEqGain3", "wetEqGain4", "wetEqGain5", "wetEqDynRange1", "wetEqBand5On" }) set (id, 0); }   // empty EQ
     glow->togglePanel ("wet", ModuleIcon::Kind::eq);   shot ("ui_eq.png");
-    set ("wetEqDynRange1", 0); set ("wetEqGain5", 0); set ("wetEqBand5On", 0);   // reopen on the spectral band
+    set ("wetEqDynRange1", 0); set ("wetEqGain1", 0); set ("wetEqGain5", 0); set ("wetEqBand5On", 0);   // reopen on the spectral band
     glow->togglePanel ("wet", ModuleIcon::Kind::eq); glow->togglePanel ("wet", ModuleIcon::Kind::eq); shot ("ui_spectral.png");
+    // one of each: low cut, notch, a big boost (the scale zooms out), tilt
+    for (auto* id : { "wetEqDynRange3", "wetEqDynSpectral3" }) set (id, 0);
+    set ("wetEqType1", 5); set ("wetEqFreq1", 60); set ("wetEqQ1", 0.707f); set ("wetEqGain2", 16); set ("wetEqFreq2", 400); set ("wetEqType3", 8); set ("wetEqFreq3", 1500); set ("wetEqQ3", 4);
+    glow->togglePanel ("wet", ModuleIcon::Kind::eq); glow->togglePanel ("wet", ModuleIcon::Kind::eq); shot ("ui_types.png");
     glow->togglePanel ("wet", ModuleIcon::Kind::comp); shot ("ui_comp.png");
     return 0;
 }

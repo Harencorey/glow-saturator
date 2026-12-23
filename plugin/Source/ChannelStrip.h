@@ -12,6 +12,17 @@
 // Everything here is real-time safe: no allocation after prepare(), no locks.
 
 //==============================================================================
+// What a band is. 'bell' (0) also means "whatever the old Shelf switch says" on bands 1 and 4, so
+// sessions and automation from before the types existed keep working.
+namespace BandType
+{
+    enum Type { bell = 0, lowShelf, highShelf, tilt, lowCut12, lowCut24, highCut12, highCut24, notch, bandPass, allPass, count };
+    inline constexpr const char* names[count] { "Bell", "Low Shelf", "High Shelf", "Tilt", "Low Cut 12", "Low Cut 24", "High Cut 12", "High Cut 24", "Notch", "Band Pass", "All Pass" };
+    inline constexpr const char* shortNames[count] { "BELL", "LO SH", "HI SH", "TILT", "LC 12", "LC 24", "HC 12", "HC 24", "NOTCH", "BPASS", "APASS" };
+    inline bool hasGain (int t) { return t <= tilt; }                          // else Gain and the dynamics do nothing
+    inline bool hasQ (int t) { return t != lowCut12 && t != highCut12; }
+}
+
 struct EqSettings
 {
     static constexpr int kBands = 8;   // 1-4 always shown; 5-8 are added on the curve
@@ -30,9 +41,16 @@ struct EqSettings
     float dynRelease[kBands] { 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f, 120.0f };   // ms
     bool dynExt[kBands] {};   // key: this path's own signal, or the external sidechain
     // spectral: instead of moving the whole band, cut only the resonances inside it (see Spectral.h).
-    // dynRange is then the deepest cut (its sign doesn't matter) and dynSens replaces the threshold.
+    // dynRange is then how far it goes (negative cuts what sticks out, positive lifts it) and dynSens replaces the threshold.
     bool dynSpectral[kBands] {};
     float dynSens[kBands] { 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f, 50.0f };   // 0..100
+    int type[kBands] {};     // BandType
+    int typeOf (int b) const
+    {
+        if (b < 0 || b >= kBands) return BandType::bell;
+        if (type[b] != BandType::bell) return type[b];
+        return b == 0 && lowShelf ? BandType::lowShelf : b == 3 && highShelf ? BandType::highShelf : BandType::bell;
+    }
     int voice = 0;           // EqVoice: CLASSIC (up to v0.1.x), OPEN, PUNCH, PASSIVE
 };
 
@@ -61,13 +79,16 @@ namespace EqVoice
         if (i < EqSettings::kBands)
         {
             Band b { s.bandOn[i], s.freq[i], s.gain[i], s.q[i] };
-            const bool shelf = (i == 0 && s.lowShelf) || (i == 3 && s.highShelf);
+            const int t = s.typeOf (i);
+            const bool shelf = t == BandType::lowShelf || t == BandType::highShelf;
+            if (t == BandType::tilt) b.q *= 0.5f;   // a tilt is a broad thing
+            if (! shelf && t != BandType::bell) return b;
             if (s.voice == punch && ! shelf) b.q = proportionalQ (b.q, b.gain);
             if (s.voice == passive)
             {
                 // passive LC network: everything is broad
                 b.q *= shelf ? 0.75f : 0.6f;
-                if (i == 0 && shelf && b.gain > 0.0f)
+                if (i == 0 && t == BandType::lowShelf && b.gain > 0.0f)
                 {
                     b.gain -= resolve (s, kCompanion).gain;
                     b.freq = juce::jmin (20000.0f, b.freq * 1.7f);   // so the knob frequency is well inside the boost
@@ -79,7 +100,7 @@ namespace EqVoice
         // shelf cuts while the main one boosts by the same extra amount: the bottom still lands
         // on the knob's gain, with a dip above it that clears out the low mids. Q sets the dip.
         Band c;
-        c.on = s.voice == passive && s.bandOn[0] && s.lowShelf && s.gain[0] > 0.0f;
+        c.on = s.voice == passive && s.bandOn[0] && s.typeOf (0) == BandType::lowShelf && s.gain[0] > 0.0f;
         if (! c.on) return c;
         c.freq = juce::jmin (20000.0f, s.freq[0] * 7.0f);
         c.gain = -juce::jmin (9.0f, 0.55f * s.gain[0] * juce::jlimit (0.0f, 2.0f, s.q[0] / 0.7f));
@@ -97,13 +118,13 @@ public:
     void prepare (double sampleRate, int maxBlock)
     {
         sr = sampleRate;
-        for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (b, true, true));
+        for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (EqSettings(), b));
         for (auto& d : dyn) { d.seg.assign ((size_t) (maxBlock / Coherent::Stage::kSeg + 2), 0.0f); }
         spectral.prepare (sr, maxBlock);
         reset();
     }
 
-    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); for (auto& d : dyn) d.reset(); spectral.reset(); }
+    void reset() { for (auto& m : main) m.reset(); for (auto& a : comp) a.reset(); for (auto& a : comp2) a.reset(); for (auto& d : dyn) d.reset(); spectral.reset(); for (auto& ph : phase) ph.reset(); }
     void snap() { for (auto& st : stages) st.snapNext(); }
 
     // Dynamic EQ: works out every band's extra gain for this block, one value per 32 samples.
@@ -116,7 +137,7 @@ public:
         for (int b = 0; b < EqSettings::kBands; ++b)
         {
             auto& d = dyn[(size_t) b];
-            const float range = s.on && allowed && s.bandOn[b] && ! s.dynSpectral[b] ? s.dynRange[b] : 0.0f;
+            const float range = s.on && allowed && s.bandOn[b] && ! s.dynSpectral[b] && BandType::hasGain (s.typeOf (b)) ? s.dynRange[b] : 0.0f;
             const bool wanted = std::abs (range) >= 0.05f;
             d.live = wanted || std::abs (d.now) > 0.01f;
             if (! d.live) { if (std::abs (d.now) > 0.0f || d.env > 0.0f) d.reset(); d.meter.store (0.0f); continue; }
@@ -124,13 +145,13 @@ public:
             const auto* key = s.dynExt[b] ? ext : &own;
             // listen to what the band works on: around a bell, below a low shelf, above a high shelf
             const double f = juce::jlimit (20.0, 0.45 * sr, (double) s.freq[b]);
-            if (std::abs (f - d.f) > 0.01 || std::abs (s.q[b] - d.q) > 1.0e-3f || d.kind != kindFor (b, s.lowShelf, s.highShelf))
+            if (std::abs (f - d.f) > 0.01 || std::abs (s.q[b] - d.q) > 1.0e-3f || d.kind != kindFor (s, b))
             {
-                d.f = f; d.q = s.q[b]; d.kind = kindFor (b, s.lowShelf, s.highShelf);
+                d.f = f; d.q = s.q[b]; d.kind = kindFor (s, b);
                 for (auto& bq : d.bp)
                 {
                     if (d.kind == Coherent::Kind::lowShelf)       bq.setLowPass (f, 0.70710678, sr);
-                    else if (d.kind == Coherent::Kind::highShelf) bq.setHighPass (f, 0.70710678, sr);
+                    else if ((d.kind == Coherent::Kind::highShelf || d.kind == Coherent::Kind::tilt)) bq.setHighPass (f, 0.70710678, sr);
                     else                                          bq.setBandPass (f, juce::jlimit (0.3, 4.0, (double) d.q), sr);
                 }
             }
@@ -159,10 +180,10 @@ public:
         std::array<SpectralSuppressor::Band, EqSettings::kBands> sp;
         for (int b = 0; b < EqSettings::kBands; ++b)
         {
-            const auto k = kindFor (b, s.lowShelf, s.highShelf);
-            sp[(size_t) b] = { s.on && allowed && s.bandOn[b] && s.dynSpectral[b] && std::abs (s.dynRange[b]) >= 0.05f, s.dynExt[b],
-                               k == Coherent::Kind::lowShelf ? 1 : k == Coherent::Kind::highShelf ? 2 : 0,
-                               s.freq[b], s.q[b], std::abs (s.dynRange[b]), s.dynSens[b], s.dynAttack[b], s.dynRelease[b] };
+            const auto k = kindFor (s, b);
+            sp[(size_t) b] = { s.on && allowed && s.bandOn[b] && s.dynSpectral[b] && BandType::hasGain (s.typeOf (b)) && std::abs (s.dynRange[b]) >= 0.05f, s.dynExt[b],
+                               k == Coherent::Kind::lowShelf ? 1 : k == Coherent::Kind::highShelf || k == Coherent::Kind::tilt ? 2 : 0,
+                               s.freq[b], s.q[b], s.dynRange[b], s.dynSens[b], s.dynAttack[b], s.dynRelease[b] };
         }
         spectral.detect (sp, own, ext);
     }
@@ -177,17 +198,20 @@ public:
         for (int b = 0; b < EqVoice::kStages; ++b)
         {
             auto& st = stages[(size_t) b];
-            const auto k = kindFor (b, s.lowShelf, s.highShelf);
+            const auto k = kindFor (s, b);
+            const auto r = EqVoice::resolve (s, b);
+            const bool allPass = s.typeOf (b) == BandType::allPass;
+            if (b < EqSettings::kBands)
+                phase[(size_t) b].set (s.on && allowed && r.on && allPass, r.freq, r.q);
             if (k != st.getKind())
             {
-                // shelf <-> bell: different filter, so start it fresh (the toggle is a click anyway)
-                st.setKind (k);
-                st.snapNext();
+                // another type: the old filter fades out first, then the new one fades in
+                if (st.idle()) st.setKind (k);
+                else { st.plan (false, r.freq, r.gain, r.q, n, coherent, nullptr); continue; }
             }
             st.setMatched (s.voice != EqVoice::classic);
-            const auto r = EqVoice::resolve (s, b);
             const bool live = b < EqSettings::kBands && dyn[(size_t) b].live;
-            st.plan (s.on && allowed && r.on, r.freq, r.gain, r.q, n, coherent, live ? dyn[(size_t) b].seg.data() : nullptr);
+            st.plan (s.on && allowed && r.on && ! allPass, r.freq, r.gain, r.q, n, coherent, live ? dyn[(size_t) b].seg.data() : nullptr);
         }
     }
 
@@ -196,6 +220,7 @@ public:
     {
         for (int b = 0; b < EqVoice::kStages; ++b)
             if (stages[(size_t) b].busy()) main[(size_t) b].process (stages[(size_t) b], block);
+        for (auto& ph : phase) ph.process (block, sr);
         spectral.process (block);
     }
 
@@ -223,8 +248,9 @@ public:
         {
             if (i < 0) continue;
             const auto r = EqVoice::resolve (s, i);
-            if (! r.on || std::abs (r.gain) < 0.01f) continue;
-            const auto c = Coherent::Stage::prototypeFor (kindFor (i, s.lowShelf, s.highShelf), r.freq, r.gain, juce::jmax (0.1f, r.q),
+            if (! r.on || s.typeOf (i) == BandType::allPass) continue;
+            if (! Coherent::isCut (kindFor (s, i)) && std::abs (r.gain) < 0.01f) continue;
+            const auto c = Coherent::Stage::prototypeFor (kindFor (s, i), r.freq, r.gain, juce::jmax (0.1f, r.q),
                                                           sampleRate, s.voice != EqVoice::classic);
             for (int k = 0; k < n; ++k) out[k] += (float) Coherent::magDb (c, f[k], sampleRate);
         }
@@ -237,20 +263,74 @@ public:
         for (int b = 0; b < EqVoice::kStages; ++b)
         {
             const auto r = EqVoice::resolve (s, b);
-            if (r.on && std::abs (r.gain) >= 0.01f)
-                total += Coherent::Stage::responseDb (kindFor (b, s.lowShelf, s.highShelf), r.freq, r.gain,
+            if (r.on && s.typeOf (b) != BandType::allPass && (Coherent::isCut (kindFor (s, b)) || std::abs (r.gain) >= 0.01f))
+                total += Coherent::Stage::responseDb (kindFor (s, b), r.freq, r.gain,
                                                       juce::jmax (0.1f, r.q), f, sampleRate, s.voice != EqVoice::classic);
         }
         return (float) total;
     }
 
 private:
-    static Coherent::Kind kindFor (int b, bool lowShelf, bool highShelf)
+    static Coherent::Kind kindFor (const EqSettings& s, int b)
     {
-        if (b == EqVoice::kCompanion || (b == 0 && lowShelf)) return Coherent::Kind::lowShelf;
-        if (b == 3 && highShelf) return Coherent::Kind::highShelf;
-        return Coherent::Kind::peak;
+        using K = Coherent::Kind;
+        if (b == EqVoice::kCompanion) return K::lowShelf;
+        switch (s.typeOf (b))
+        {
+            case BandType::lowShelf:  return K::lowShelf;
+            case BandType::highShelf: return K::highShelf;
+            case BandType::tilt:      return K::tilt;
+            case BandType::lowCut12:  return K::highPass12;
+            case BandType::lowCut24:  return K::lowCut24;
+            case BandType::highCut12: return K::highCut12;
+            case BandType::highCut24: return K::highCut24;
+            case BandType::notch:     return K::notch;
+            case BandType::bandPass:  return K::bandPass;
+            default:                  return K::peak;   // (an all-pass runs on its own, see PhaseBand)
+        }
     }
+
+    // An all-pass band: turns the phase of this path only, which is what it's for (so it's the
+    // one band type that is NOT matched on the other path). Fades in and out over 20 ms.
+    struct PhaseBand
+    {
+        std::array<Biquad, 2> f;
+        bool want = false;
+        float freq = 1000.0f, q = 1.0f, curF = 1000.0f, curQ = 1.0f, mix = 0.0f;
+        void set (bool on, float hz, float qq) { want = on; freq = hz; q = qq; }
+        void reset() { for (auto& b : f) b.reset(); mix = want ? 1.0f : 0.0f; curF = freq; curQ = q; }
+        void process (juce::dsp::AudioBlock<float>& block, double sr)
+        {
+            if (! want && mix <= 0.0f) return;
+            if (mix <= 0.0f) { curF = freq; curQ = q; for (auto& b : f) b.reset(); }
+            const int n = (int) block.getNumSamples(), nch = juce::jmin (2, (int) block.getNumChannels());
+            const float step = (float) (1.0 / (0.02 * sr)) * (want ? 1.0f : -1.0f);
+            for (int i0 = 0; i0 < n; i0 += 32)
+            {
+                const int i1 = juce::jmin (n, i0 + 32);
+                const float a = std::exp (-(float) (i1 - i0) / (0.03f * (float) sr));
+                curF = freq * std::pow (curF / freq, a);
+                curQ = q + (curQ - q) * a;
+                const double w = juce::MathConstants<double>::twoPi * juce::jlimit (5.0, 0.45 * sr, (double) curF) / sr;
+                const double al = std::sin (w) / (2.0 * juce::jmax (0.1, (double) curQ)), n0 = 1.0 / (1.0 + al);
+                const double c1 = -2.0 * std::cos (w) * n0, c2 = (1.0 - al) * n0, m0 = mix;
+                for (int c = 0; c < nch; ++c)
+                {
+                    auto& b = f[(size_t) c];
+                    b.b0 = c2; b.b1 = c1; b.b2 = 1.0; b.a1 = c1; b.a2 = c2;
+                    auto* x = block.getChannelPointer ((size_t) c);
+                    float m = (float) m0;
+                    for (int i = i0; i < i1; ++i)
+                    {
+                        m = juce::jlimit (0.0f, 1.0f, m + step);
+                        x[i] = (float) (x[i] + m * (b.process ((double) x[i]) - x[i]));
+                    }
+                    mix = m;
+                }
+            }
+        }
+    };
+    std::array<PhaseBand, EqSettings::kBands> phase;
 
     struct Dyn
     {

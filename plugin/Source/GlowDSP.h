@@ -614,6 +614,10 @@ public:
             const float step = (float) (1.0 / (0.02 * sr)) * (target > keepMix ? 1.0f : -1.0f);
             const float k0 = keepMix;
             float kEnd = k0;
+            // IRON's Odd pushes only the core and never reaches its clean gain (see DriveTypes::process),
+            // so it has to come back out here. Otherwise the lows return up to 12 dB too quiet or too loud.
+            const float cleanCur = curType == DriveTypes::iron ? oddInv : 1.0f;
+            const float cleanOld = oldType == DriveTypes::iron ? oddInv : 1.0f;
             for (int c = 0; c < nch; ++c)
             {
                 auto* y = block.getChannelPointer ((size_t) c);
@@ -623,11 +627,11 @@ public:
                 {
                     km = target > km ? juce::jmin (target, km + step) : juce::jmax (target, km + step);
                     const float t = (float) (i + 1) / (float) n;
-                    float gw = (g0 + (g1 - g0) * t) * (p0 + (p1 - p0) * t);
+                    float gw = (g0 + (g1 - g0) * t) * cleanCur * (p0 + (p1 - p0) * t);
                     if (postComp)   // after a type switch: blend the two cores' clean gains like the cores
                     {
                         const float fd = fadeStart + (typeFade - fadeStart) * t;
-                        gw = fd * oldG * oldP + (1.0f - fd) * (g0 + (g1 - g0) * t) * pTarget;
+                        gw = fd * oldG * cleanOld * oldP + (1.0f - fd) * (g0 + (g1 - g0) * t) * cleanCur * pTarget;
                     }
                     y[i] += km * gw * l[i];
                 }
@@ -691,6 +695,7 @@ public:
         smOut.skip (n);
         autoMeter.store (params.autoGain ? autoApplied : 0.0f);
         applyBandSolo (block, nch, n);
+        applyBandMutes (block, nch, n);
         storePeaks (block, nch, n, outPeak);     // output meter
         if ((sampleCount + n) % kEnvChunk == 0) updateEnvOffset();
     }
@@ -790,7 +795,7 @@ private:
                     return DriveTypes::process (t, s.ts, set, diodeKnee, v2, gain, oddLin, evenGain);
                 };
                 float y = run (curType, g);
-                const float lin = (curType == tube ? vT : v2) * g;   // a clean path's output
+                const float lin = (curType == tube ? vT : v2) * (curType == iron ? g * oddInv : g);   // a clean path's output
                 if (oddActive && (i & 3) == 0)
                 {
                     const float yRef = curType == tube ? stage (vT * g * oddInv, kneeOut, shape.asym, shape.k2, evenGain)
@@ -921,6 +926,52 @@ private:
     // EQ band solo: while you hold Shift on an EQ point, the output is band-passed to that
     // band's region (bell: band-pass at its exact frequency and Q; low shelf: low-pass; high shelf:
     // high-pass) so you hear exactly what it's working on. Fades in/out over 20 ms.
+    // which part of the spectrum a band works on: 1 = below its frequency, 2 = above it, 0 = around it
+    static int bandSide (const EqSettings& e, int b)
+    {
+        const int t = e.typeOf (b);
+        return t == BandType::lowShelf || t == BandType::lowCut12 || t == BandType::lowCut24 ? 1
+             : t == BandType::highShelf || t == BandType::highCut12 || t == BandType::highCut24 ? 2 : 0;
+    }
+    void applyBandMutes (juce::dsp::AudioBlock<float>& block, int nch, int n)
+    {
+        const int packed = eqMutes.load(), path = packed / 256, mask = packed & 255;
+        if (path > 0) mutePath = path;   // (stays known while the last one fades out)
+        const EqSettings& e = mutePath == 1 ? params.dry.eq : params.wet.eq;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            auto& mu = mutes[(size_t) b];
+            const bool want = (mask >> b & 1) != 0;
+            if (! want && mu.mix <= 0.0f) continue;
+            const double f = juce::jlimit (20.0, 0.45 * sr, (double) e.freq[b]), q = juce::jlimit (0.1, 10.0, (double) e.q[b]);
+            const int kind = bandSide (e, b);
+            Biquad proto;   // what's left without the band: below a high shelf, above a low one, around a bell
+            if (kind == 1)      proto.setHighPass (f, 0.70710678, sr);
+            else if (kind == 2) proto.setLowPass (f, 0.70710678, sr);
+            else                proto.setBandPass (f, q, sr);
+            for (auto& c : mu.f) for (auto& bq : c)
+            {
+                bq.b0 = proto.b0; bq.b1 = proto.b1; bq.b2 = proto.b2; bq.a1 = proto.a1; bq.a2 = proto.a2;
+                if (mu.mix <= 0.0f) bq.reset();
+            }
+            const float step = (float) (1.0 / (0.02 * sr)) * (want ? 1.0f : -1.0f);
+            const float m0 = mu.mix;
+            for (int c = 0; c < nch && c < 2; ++c)
+            {
+                auto* x = block.getChannelPointer ((size_t) c);
+                float m = m0;
+                for (int i = 0; i < n; ++i)
+                {
+                    m = juce::jlimit (0.0f, 1.0f, m + step);
+                    const double in = x[i];
+                    double v = in;
+                    for (auto& bq : mu.f[(size_t) c]) { const double y = bq.process (v); v = kind == 0 ? v - y : y; }   // twice: a clear hole
+                    x[i] = (float) (in + m * (v - in));
+                }
+                mu.mix = m;
+            }
+        }
+    }
     void applyBandSolo (juce::dsp::AudioBlock<float>& block, int nch, int n)
     {
         const int path = eqSoloPath.load(), band = eqSoloBand.load();
@@ -932,8 +983,9 @@ private:
             const double f = juce::jlimit (20.0, 0.45 * sr, (double) e.freq[band]);
             const double q = juce::jlimit (0.1, 10.0, (double) e.q[band]);   // same range as the band's Q
             Biquad proto;
-            if (band == 0 && e.lowShelf)       proto.setLowPass (f, 0.70710678, sr);
-            else if (band == 3 && e.highShelf) proto.setHighPass (f, 0.70710678, sr);
+            const int side = bandSide (e, band);
+            if (side == 1)      proto.setLowPass (f, 0.70710678, sr);
+            else if (side == 2) proto.setHighPass (f, 0.70710678, sr);
             else                               proto.setBandPass (f, q, sr);
             for (auto& b : soloBp) { b.b0 = proto.b0; b.b1 = proto.b1; b.b2 = proto.b2; b.a1 = proto.a1; b.a2 = proto.a2; }
             if (soloMix <= 0.0f) for (auto& b : soloBp) b.reset();
@@ -956,6 +1008,9 @@ private:
 
 public:
     // UI: solo an EQ band (path 1 = Dry EQ, 2 = Wet EQ, 3 = pre EQ; band 0..3), or -1 = off
+    // EQ band mutes: takes those bands' parts of the spectrum out of the output, the opposite of solo.
+    // For listening only, like solo (not saved, and off when the window closes). bit b = band b.
+    void setEqMutes (int path, int mask) { eqMutes.store (path > 0 ? path * 256 + (mask & 255) : 0); }
     void setEqSolo (int path, int band) { eqSoloBand = band; eqSoloPath = band < 0 ? 0 : path; }
 private:
 
@@ -1039,7 +1094,10 @@ private:
     float autoGainDb = 0.0f, autoApplied = 0.0f;
     std::atomic<float> autoMeter { 0.0f };
     std::atomic<float> drivenMeter { 0.0f };
-    std::atomic<int> eqSoloPath { 0 }, eqSoloBand { -1 };
+    std::atomic<int> eqSoloPath { 0 }, eqSoloBand { -1 }, eqMutes { 0 };
+    struct BandMute { std::array<std::array<Biquad, 2>, 2> f; float mix = 0.0f; };
+    std::array<BandMute, EqSettings::kBands> mutes;
+    int mutePath = 2;
     std::array<Biquad, 2> soloBp;
     float soloMix = 0.0f;
 public:

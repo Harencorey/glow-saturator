@@ -24,7 +24,7 @@ public:
         bool on = false, ext = false;
         int shape = 0;            // 0 bell, 1 low shelf, 2 high shelf: the region it may work in
         float freq = 1000.0f, q = 1.0f;
-        float depth = 6.0f;       // dB, deepest cut
+        float depth = -6.0f;      // dB: how far. Negative cuts what sticks out, positive lifts it
         float sens = 50.0f;       // 0..100: how little something has to stick out
         float attackMs = 5.0f, releaseMs = 120.0f;
     };
@@ -136,13 +136,13 @@ public:
                 {
                     float t = 0.0f;
                     if (run && weight[b][k] > 0.0f && over[src][k] > thr)
-                        t = -weight[b][k] * s.depth * (1.0f - std::exp (-(over[src][k] - thr) / juce::jmax (0.5f, 0.5f * s.depth)));
+                        t = weight[b][k] * s.depth * (1.0f - std::exp (-(over[src][k] - thr) / juce::jmax (0.5f, 0.5f * std::abs (s.depth))));
                     auto& c = cut[b][k];
-                    const float co = t < c ? aA : aR;
+                    const float co = std::abs (t) > std::abs (c) ? aA : aR;
                     c = co * c + (1.0f - co) * t;
-                    if (std::abs (c) < 0.005f && t >= 0.0f) c = 0.0f;
-                    if (c < 0.0f) held[b] = true;
-                    want[k] = juce::jmin (want[k], c);   // where bands overlap the deeper one wins, they don't stack
+                    if (std::abs (c) < 0.005f && std::abs (t) <= 0.0f) c = 0.0f;
+                    if (std::abs (c) > 0.0f) held[b] = true;
+                    if (std::abs (c) > std::abs (want[k])) want[k] = c;   // where bands overlap the stronger one wins, they don't stack
                 }
             }
             // neighbouring bells add up; scale each so the total lands on what was asked for
@@ -150,10 +150,11 @@ public:
             for (int k = 0; k < kNodes; ++k)
             {
                 g[k] = 0.0f;
-                if (want[k] >= 0.0f) continue;
+                if (std::abs (want[k]) <= 0.0f) continue;
                 float total = 0.0f;
                 for (int d = -kSpan; d <= kSpan; ++d) if (k + d >= 0 && k + d < kNodes) total += want[k + d] * reach[std::abs (d)];
-                g[k] = want[k] * want[k] / juce::jmin (total, want[k]);
+                // (a neighbour going the other way never makes a bell bigger than asked)
+                g[k] = total * want[k] > want[k] * want[k] ? want[k] * want[k] / total : want[k];
                 busy = true;
             }
         }
@@ -165,7 +166,7 @@ public:
             if (busy) for (int d = -kSpan; d <= kSpan; ++d) if (k + d >= 0 && k + d < kNodes) total += g[k + d] * reach[std::abs (d)];
             meter[(size_t) k].store (total);
         }
-        if (! any && ! busy) { for (float v : lastGain) if (v < 0.0f) return; reset(); }   // all let go: back to costing nothing
+        if (! any && ! busy) { for (float v : lastGain) if (std::abs (v) > 0.0f) return; reset(); }   // all let go: back to costing nothing
     }
 
     void process (juce::dsp::AudioBlock<float>& block)
@@ -174,8 +175,8 @@ public:
         const int n = (int) block.getNumSamples(), ch = juce::jmin (2, (int) block.getNumChannels());
         for (int k = 0; k < usable; ++k)
         {
-            bool used = lastGain[k] < 0.0f;
-            for (int s = 0; s < numSegs && ! used; ++s) used = seg[(size_t) (s * kNodes + k)] < 0.0f;
+            bool used = std::abs (lastGain[k]) > 0.0f;
+            for (int s = 0; s < numSegs && ! used; ++s) used = std::abs (seg[(size_t) (s * kNodes + k)]) > 0.0f;
             if (! used) continue;
             for (int s = 0; s < numSegs; ++s)
             {
@@ -199,7 +200,7 @@ public:
                 }
             }
             // at 0 dB a bell is a plain wire and its memory drains in two samples, so dropping it is silent
-            if (lastGain[k] >= 0.0f) for (auto& f : filters[k]) f.reset();
+            if (std::abs (lastGain[k]) <= 0.0f) for (auto& f : filters[k]) f.reset();
         }
     }
     void resetFilters() { for (auto& f : filters) for (auto& b : f) b.reset(); }

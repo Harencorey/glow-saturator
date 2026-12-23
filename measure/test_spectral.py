@@ -30,6 +30,7 @@ n0 = change(pink, 3000, 1.0, **band); check(abs(n0) < .7, f"plain noise is left 
 tilt = np.fft.irfft(np.fft.rfft(pink) / np.maximum(F, 20) ** .75, N); tilt *= .05 / tilt.std(); n1 = change(tilt, 3000, 1.0, **band); check(abs(n1) < .7, f"dark, tilted noise is left alone ({n1:+.2f} dB)")
 o = change(pink + ring(200, -25), 200, **band); check(abs(o) < .3, f"ignores a ring outside the band ({o:+.2f} dB)")
 print("sensitivity 0 / 25 / 50 / 75 / 100:", "  ".join(f"{change(x, 3150, **{**band, 'dryDN3': s}):+.1f}" for s in (0, 25, 50, 75, 100)), " on the ring;", "  ".join(f"{change(x, 2200, 1/3, **{**band, 'dryDN3': s}):+.1f}" for s in (0, 25, 50, 75, 100)), " next to it")
+u = change(x, 3150, **{**band, "dryDR3": 12}); nb = change(x, 2200, **{**band, "dryDR3": 12}); check(4 < u < 12.5 and abs(nb) < 1, f"range above 0 lifts it instead ({u:+.1f} dB, {nb:+.1f} next to it)")
 k = change(pink, 3150, sc=pink + ring(3150, -30), **{**band, "dryDX3": 1}); check(k < -6, f"keyed: cuts where the sidechain rings ({k:+.1f} dB)")
 k = change(x, 3150, **{**band, "dryDX3": 1}); check(abs(k) < .1, "keyed with nothing routed: does nothing")
 gate = ((t % .5) < .25).astype(float); g = ring(3150, -20) * gate + ring(700, -20)

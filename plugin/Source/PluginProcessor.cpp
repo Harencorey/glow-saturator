@@ -48,6 +48,7 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
         dX[b] = get ("EqDynExt" + juce::String (b + 1));
         dS[b] = get ("EqDynSpectral" + juce::String (b + 1));
         dN[b] = get ("EqDynSens" + juce::String (b + 1));
+        type[b] = get ("EqType" + juce::String (b + 1));
     }
     lowShelf = get ("EqLowShelf");
     highShelf = get ("EqHighShelf");
@@ -81,6 +82,7 @@ void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
         st.eq.dynExt[b] = dX[b]->load() > 0.5f;
         st.eq.dynSpectral[b] = dS[b]->load() > 0.5f;
         st.eq.dynSens[b] = dN[b]->load();
+        st.eq.type[b] = juce::jlimit (0, (int) BandType::count - 1, (int) std::lround (type[b]->load()));
     }
     st.eq.lowShelf = lowShelf->load() > 0.5f;
     st.eq.highShelf = highShelf->load() > 0.5f;
@@ -269,6 +271,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
             addFloat (l, id ("EqDynRelease" + n), B + " Dyn Release", dr, def.dynRelease[b], ms);
             l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynExt" + n, 1 }, B + " Dyn Sidechain", false));
             l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynSpectral" + n, 1 }, B + " Spectral", false));
+            StringArray types;
+            for (auto* t : BandType::names) types.add (t);
+            if (b == 0 || b == 3) types.set (0, "Bell / Shelf switch");   // the older Low / High Shelf parameter decides
+            l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "EqType" + n, 1 }, B + " Type", types, 0));
             addFloat (l, id ("EqDynSens" + n), B + " Spectral Sensitivity", { 0.0f, 100.0f, 0.1f }, def.dynSens[b], pct);
         }
     }

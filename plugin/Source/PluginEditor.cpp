@@ -553,6 +553,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
     {
         const int path = prefix == "dry" ? 1 : 2;
         panel->setSoloHandler ([this, path] (int band) { proc.setEqSolo (path, band); });
+        panel->setMuteHandler ([this, path] (int mask) { proc.setEqMutes (path, mask); });
     }
     panel->onClose = [this] { MessageManager::callAsync ([sp = Component::SafePointer<GlowEditor> (this)]
                                                          { if (sp != nullptr) sp->closePanel(); }); };
@@ -564,6 +565,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
 
 void GlowEditor::closePanel()
 {
+    proc.setEqMutes (0, 0);
     proc.setEqSolo (0, -1);   // never leave a band soloed
     if (panel != nullptr)
     {

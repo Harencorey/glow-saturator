@@ -31,11 +31,16 @@
 // sample plan, so they stay locked even while things move.
 namespace Coherent
 {
-    enum class Kind { peak, lowShelf, highShelf, highPass, highPass12, highPass6, highPass36a, highPass36b };
+    enum class Kind { peak, lowShelf, highShelf, highPass, highPass12, highPass6, highPass36a, highPass36b,
+                      tilt, lowCut24, highCut24, highCut12, notch, bandPass };   // EQ band types
     inline bool isHighPass (Kind k)
     {
-        return k == Kind::highPass || k == Kind::highPass12 || k == Kind::highPass6 || k == Kind::highPass36a || k == Kind::highPass36b;
+        return k == Kind::highPass || k == Kind::highPass12 || k == Kind::highPass6 || k == Kind::highPass36a || k == Kind::highPass36b || k == Kind::lowCut24;
     }
+    // filters without a gain: they switch in and out by crossfading, not by gain
+    inline bool isCut (Kind k) { return isHighPass (k) || k == Kind::highCut24 || k == Kind::highCut12 || k == Kind::notch || k == Kind::bandPass; }
+    // resonance of the 24 dB cuts: the pair squares the prototype, so Q 0.71 = flat, Q 2 = +9 dB at the corner
+    inline double cutQ (double q) { return 0.70710678 * std::sqrt (juce::jlimit (0.1, 10.0, q) / 0.70710678); }
     // corner shifts: the knob frequency is the -3 dB point of the finished (squared) response
     static constexpr double kLr4Shift = 1.24650, kLr2Shift = 1.55377, kLr6Shift = 1.15829;
 
@@ -81,6 +86,29 @@ namespace Coherent
                 return { c[0], c[1], c[2], c[3], c[4] };
             }
             case Kind::highPass36a: f.setHighPass (juce::jmin (0.45 * sr, fc / kLr6Shift), 1.0, sr); break;
+            case Kind::lowCut24:    f.setHighPass (juce::jmin (0.45 * sr, fc / kLr4Shift), cutQ (q), sr); break;
+            case Kind::highCut24:   f.setLowPass (juce::jmin (0.45 * sr, fc * kLr4Shift), cutQ (q), sr); break;
+            case Kind::highCut12:
+            {
+                // 1st-order low-pass x the 1st-order all-pass with the same pole
+                const double kk = std::tan (juce::MathConstants<double>::pi * juce::jmin (0.45 * sr, fc * kLr2Shift) / sr);
+                const double l = kk / (1.0 + kk), a = (kk - 1.0) / (kk + 1.0);
+                return { l * a, l * (1.0 + a), l, 2.0 * a, a * a };
+            }
+            // (the pair squares these too: Q is corrected so the knob is the finished -3 dB width)
+            case Kind::notch:
+            {
+                Biquad b; b.setBandPass (fc, 1.5538 * q, sr);   // 1 - band-pass
+                return { 1.0 - b.b0, b.a1 - b.b1, b.a2 - b.b2, b.a1, b.a2 };
+            }
+            case Kind::bandPass:    f.setBandPass (fc, 0.6436 * q, sr); break;
+            case Kind::tilt:
+            {
+                // everything above the corner up by the gain, everything below down by it
+                f.setHighShelf (fc, gainDb, q, sr);
+                const double flat = std::pow (10.0, -0.5 * gainDb / 20.0);
+                return { f.b0 * flat, f.b1 * flat, f.b2 * flat, f.a1, f.a2 };
+            }
             case Kind::highPass6:   return designFull (k, fc, gainDb, q, sr);   // not used phase-locked
         }
         return { f.b0, f.b1, f.b2, f.a1, f.a2 };
@@ -107,7 +135,13 @@ namespace Coherent
             case Kind::highPass:
             case Kind::highPass12:
             case Kind::highPass36a:
-            case Kind::highPass36b: f.setIdentity(); break;   // these high-passes are always phase-locked
+            case Kind::highPass36b:
+            case Kind::lowCut24:
+            case Kind::highCut24:
+            case Kind::highCut12:
+            case Kind::notch:
+            case Kind::bandPass:    f.setIdentity(); break;   // these are always phase-locked
+            case Kind::tilt:        return designHalf (k, fc, 2.0 * gainDb, q, sr);
         }
         return { f.b0, f.b1, f.b2, f.a1, f.a2 };
     }
@@ -122,6 +156,13 @@ namespace Coherent
     // from the numerator, so it works on these unchanged.
     inline Coeffs designMatched (Kind k, double fc, double gainDb, double q, double sr)
     {
+        if (k == Kind::tilt)
+        {
+            auto c = designMatched (Kind::highShelf, fc, 2.0 * gainDb, q, sr);
+            const double flat = std::pow (10.0, -gainDb / 20.0);
+            c.b0 *= flat; c.b1 *= flat; c.b2 *= flat;
+            return c;
+        }
         if (k == Kind::highShelf)
         {
             // A high shelf is the same low shelf turned the other way up, plus a flat gain (exactly so
@@ -217,6 +258,7 @@ namespace Coherent
         void snapNext() { snap = true; }
 
         void setKind (Kind k) { kind = k; }
+        bool idle() const { return snap || ! active; }   // nothing running: safe to become another kind
         void setMatched (bool on) { matched = on; }   // analog-matched designs (glides over, 30 ms)
         Kind getKind() const { return kind; }
 
@@ -226,12 +268,12 @@ namespace Coherent
         // dyn: dynamic EQ, an extra gain in dB for each segment (nullptr = a static band)
         void plan (bool enabled, float freq, float gainDb, float q, int n, bool coherent = true, const float* dyn = nullptr)
         {
-            if (isHighPass (kind)) coherent = kind != Kind::highPass6;   // 6 dB/oct: always the ordinary filter
+            if (isCut (kind)) coherent = kind != Kind::highPass6;   // 6 dB/oct: always the ordinary filter
             numSegs = (n + kSeg - 1) / kSeg;
             const double tf = juce::jlimit (5.0, 0.45 * sr, (double) freq);
             const double tq = juce::jmax (0.1, (double) q);
-            const double tg = isHighPass (kind) ? 0.0 : (double) gainDb;
-            const bool need = isHighPass (kind) ? enabled : (enabled && (std::abs (tg) >= 0.01 || dyn != nullptr));
+            const double tg = isCut (kind) ? 0.0 : (double) gainDb;
+            const bool need = isCut (kind) ? enabled : (enabled && (std::abs (tg) >= 0.01 || dyn != nullptr));
 
             bool snapped = false;
             if (snap)
@@ -258,7 +300,7 @@ namespace Coherent
                 gDyn = dyn != nullptr ? (double) dyn[s] : 0.0;
                 mt = matched ? juce::jmin (1.0f, mt + dEn) : juce::jmax (0.0f, mt - dEn);
                 // HPF switching off: glide down to the bottom first, crossfade out down there
-                const double tfe = (isHighPass (kind) && ! need) ? kHpOffHz : tf;
+                const double tfe = (isCut (kind) && ! need) ? offHz (tf) : tf;
                 curF = std::exp (aGlide * std::log (curF) + (1.0 - aGlide) * std::log (tfe));
                 curQ = aGlide * curQ + (1.0 - aGlide) * tq;
                 curG = aGlide * curG + (1.0 - aGlide) * tg;
@@ -266,17 +308,17 @@ namespace Coherent
                 if (std::abs (curF - tfe) < 1.0e-6 * tfe) curF = tfe;
                 if (std::abs (curQ - tq) < 1.0e-6) curQ = tq;
 
-                if (isHighPass (kind))
+                if (isCut (kind))
                 {
                     // crossfades in/out only at the very bottom of its range (where it's nearly
                     // transparent): switching on, it starts at 10 Hz and glides up to the knob
                     seg.m0 = m;
                     if (need)
                     {
-                        if (! active) { active = true; seg.fresh = true; m = 0.0f; seg.m0 = 0.0f; curF = kHpOffHz; }
+                        if (! active) { active = true; seg.fresh = true; m = 0.0f; seg.m0 = 0.0f; curF = offHz (tf); curQ = tq; }
                         m = juce::jmin (1.0f, m + dM);
                     }
-                    else if (active && curF < 1.05 * kHpOffHz) m = juce::jmax (0.0f, m - dM);
+                    else if (active && std::abs (std::log (curF / offHz (tf))) < 0.049) m = juce::jmax (0.0f, m - dM);
                     seg.m1 = m;
                     seg.active = active;
                     if (active && ! need && m <= 0.0f) active = false;   // from the next segment on
@@ -317,7 +359,7 @@ namespace Coherent
                     if (dirty || seg.fresh || ne (pf, curF) || ne (pq, curQ) || ne (pg, curG) || ne ((double) pe, (double) e) || ne ((double) pen, (double) en) || ne (pd, gDyn) || ne ((double) pmt, (double) mt))
                     {
                         const double qEff = curQ * std::pow (10.0, (double) e);
-                        const float mk = isHighPass (kind) ? 0.0f : mt;
+                        const float mk = isCut (kind) ? 0.0f : mt;
                         // (both designs are stable, and so is any blend of their coefficients)
                         coeffs = mk >= 1.0f ? designMatched (kind, curF, 0.5 * gEff, qEff, sr) : designHalf (kind, curF, gEff, qEff, sr);
                         coeffsMin = mk >= 1.0f ? designMatched (kind, curF, gEff, qEff, sr) : designFull (kind, curF, gEff, qEff, sr);
@@ -345,7 +387,7 @@ namespace Coherent
         // Full-response helper for the UI: magnitude in dB of the settled filter.
         static double responseDb (Kind k, double fc, double gainDb, double q, double freq, double sr, bool matched = false)
         {
-            if (matched && ! isHighPass (k)) return magDb (designMatched (k, fc, 0.5 * gainDb, q, sr), freq, sr);
+            if (matched && ! isCut (k)) return magDb (designMatched (k, fc, 0.5 * gainDb, q, sr), freq, sr);
             if (k == Kind::highPass6) return 0.5 * magDb (designFull (k, fc, gainDb, q, sr), freq, sr);   // magDb is 2x
             return magDb (designHalf (k, fc, gainDb, q, sr), freq, sr);
         }
@@ -353,7 +395,7 @@ namespace Coherent
         // the same, for drawing many points of one filter: design once, then magDb() per point
         static Coeffs prototypeFor (Kind k, double fc, double gainDb, double q, double sr, bool matched)
         {
-            return matched ? designMatched (k, fc, 0.5 * gainDb, q, sr) : designHalf (k, fc, gainDb, q, sr);
+            return matched && ! isCut (k) ? designMatched (k, fc, 0.5 * gainDb, q, sr) : designHalf (k, fc, gainDb, q, sr);
         }
 
         int segments() const { return numSegs; }
@@ -362,6 +404,12 @@ namespace Coherent
     private:
         static constexpr float kMaxE = 4.0f;
         static constexpr double kHpOffHz = 10.0;
+        // where a cut is (nearly) transparent, so where it fades in and out: a high-pass at the very
+        // bottom, a low-pass at the very top, the others where they are
+        double offHz (double at) const
+        {
+            return isHighPass (kind) ? kHpOffHz : kind == Kind::highCut24 || kind == Kind::highCut12 ? 0.45 * sr : at;
+        }
         static Coeffs blend (const Coeffs& a, const Coeffs& b, double t)
         {
             return { a.b0 + t * (b.b0 - a.b0), a.b1 + t * (b.b1 - a.b1), a.b2 + t * (b.b2 - a.b2), a.a1 + t * (b.a1 - a.a1), a.a2 + t * (b.a2 - a.a2) };

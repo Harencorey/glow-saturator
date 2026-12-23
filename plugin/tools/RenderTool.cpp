@@ -11,6 +11,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "GlowDSP.h"
 
+static int mutePath = 2, muteMask = 0;   // EQ band mutes
+
 int main (int argc, char** argv)
 {
     if (argc < 3)
@@ -65,6 +67,7 @@ int main (int argc, char** argv)
             if (k2 == "DX" && b >= 0 && b < nb)      { st.eq.dynExt[b] = v > 0.5f; return true; }
             if (k2 == "DS" && b >= 0 && b < nb)      { st.eq.dynSpectral[b] = v > 0.5f; return true; }   // spectral on, sensitivity
             if (k2 == "DN" && b >= 0 && b < nb)      { st.eq.dynSens[b] = v; return true; }
+            if (k2 == "T" && b >= 0 && b < nb)       { st.eq.type[b] = (int) v; return true; }   // BandType
             if (k == "Ext")                          { st.comp.extKey = v > 0.5f; return true; }
             if      (k == "Level")  st.levelDb = v;
             else if (k == "Eq")     st.eq.on = v > 0.5f;
@@ -110,6 +113,8 @@ int main (int argc, char** argv)
         else if (key == "rematch") rematch = v > 0.5f;
         else if (key == "block")   block = juce::jmax (1, (int) v);
         else if (key == "solo")    solo = (int) v;   // 1 = wet path only, 2 = dry path only (both still run)
+        else if (key == "muPath")  mutePath = (int) v;  // EQ band mutes: path 1 dry, 2 wet, and which bands (bit mask)
+        else if (key == "muMask")  muteMask = (int) v;
         else if (key == "bsPath")  bsPath = (int) v; // EQ band solo: path 1 dry, 2 wet, 3 pre ...
         else if (key == "bsBand")  bsBand = (int) v; // ... band 0..3 (-1 = off)
         else return false;
@@ -146,6 +151,7 @@ int main (int argc, char** argv)
     dsp.setParams (withMix (p));
     dsp.testSolo = solo;
     dsp.setEqSolo (bsPath, bsBand);
+    if (muteMask > 0) dsp.setEqMutes (mutePath, muteMask);
     const int lat = dsp.getLatencySamples();
 
     juce::AudioBuffer<float> buf (nch, len + lat + block);

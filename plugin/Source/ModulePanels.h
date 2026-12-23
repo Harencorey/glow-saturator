@@ -258,7 +258,8 @@ public:
     }
 
     virtual void refresh() {}   // called by the editor's timer
-    virtual void setSoloHandler (std::function<void (int)>) {}   // EQ panels: Shift-solo a band
+    virtual void setSoloHandler (std::function<void (int)>) {}   // EQ panels: solo a band
+    virtual void setMuteHandler (std::function<void (int)>) {}   // EQ panels: muted bands (bit mask)
 
 protected:
     virtual void layoutContent (juce::Rectangle<int>) = 0;
@@ -325,6 +326,8 @@ public:
     std::function<float (int)> dynNow;           // live dynamic gain of a band, dB
     std::function<float (int)> specNow;          // live spectral cut at each of the suppressor's nodes, dB
     int selected = -1;                           // drawn with a ring
+    int soloBand = -1, muteMask = 0;             // from the panel's S and M buttons
+    float span = 20.0f, wantSpan = 20.0f;        // the graph's dB scale: 90 % of half its height (the big graph picks its own)
     bool clean = false;                          // the EQ drawer: big graph, a colour per band (the pre-sat EQ keeps its look)
 
     static juce::Colour bandColour (int b)
@@ -333,13 +336,19 @@ public:
                                         juce::Colour (0xffb48be0), juce::Colour (0xff7fb2e5), juce::Colour (0xff9ac46a), juce::Colour (0xffe58bb0) };
         return c[(size_t) juce::jlimit (0, 7, b)];
     }
-    static bool working (const EqSettings& e, int b) { return exists (e, b) && (b >= 4 || std::abs (e.gain[b]) > 0.05f || std::abs (e.dynRange[b]) > 0.05f); }
+    // where a band's point sits: on its gain, or for types without one near the filter's corner
+    static float pointDb (const EqSettings& e, int b)
+    {
+        const int t = e.typeOf (b);
+        return BandType::hasGain (t) ? e.gain[b] : t >= BandType::lowCut12 && t <= BandType::highCut24 ? -3.0f : 0.0f;
+    }
+    static bool working (const EqSettings& e, int b) { return exists (e, b) && (b >= 4 || ! BandType::hasGain (e.typeOf (b)) || std::abs (e.gain[b]) > 0.05f || std::abs (e.dynRange[b]) > 0.05f); }
     juce::Point<float> pointOf (int b, bool withRange = false) const   // withRange: as far as its dynamics can take it
     {
         const auto e = read();
         const auto r = getLocalBounds().toFloat();
         return { r.getX() + r.getWidth() * std::log (e.freq[b] / 20.0f) / std::log (1000.0f),
-                 r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.0f, 1.0f, (e.gain[b] + (withRange ? e.dynRange[b] : 0.0f)) / 20.0f) };
+                 r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.0f, 1.0f, (pointDb (e, b) + (withRange ? e.dynRange[b] : 0.0f)) / span) };
     }
 
     void setAnalyser (SpectrumTap* before, SpectrumTap* after, SpectrumTap* sidechain, double sr)
@@ -352,7 +361,7 @@ public:
     // bands 5-8 only exist once they've been added
     static bool exists (const EqSettings& e, int b)
     {
-        return b < 4 || e.bandOn[b] || std::abs (e.gain[b]) > 0.05f || std::abs (e.dynRange[b]) > 0.05f;
+        return b < 4 || e.bandOn[b] || e.type[b] != 0 || std::abs (e.gain[b]) > 0.05f || std::abs (e.dynRange[b]) > 0.05f;
     }
 
     // Double-click an empty spot: a new band there (the next free one of 5-8)
@@ -363,8 +372,9 @@ public:
             if (! clean || working (read(), b)) continue;
             const auto r = getLocalBounds().toFloat();
             const float f = 20.0f * std::pow (1000.0f, (pos.x - r.getX()) / r.getWidth());
-            const float g = juce::jlimit (-18.0f, 18.0f, (r.getCentreY() - pos.y) / (r.getHeight() * 0.45f) * 20.0f);
+            const float g = juce::jlimit (-18.0f, 18.0f, (r.getCentreY() - pos.y) / (r.getHeight() * 0.45f) * span);
             gesture (freqParam[b], f); gesture (gainParam[b], g); gesture (qParam[b], 1.0f); gesture (bandOnParam[b], 1.0f);
+            if (auto* t = state.getParameter (p + "EqType" + juce::String (b + 1))) gesture (t, 0.0f);
             if (b == 0 || b == 3) gesture (state.getParameter (p + (b == 0 ? "EqLowShelf" : "EqHighShelf")), 0.0f);
             if (onParam != nullptr) gesture (onParam, 1.0f);
             if (onSelect) onSelect (b);
@@ -373,9 +383,13 @@ public:
     }
     void removeBand (int b)
     {
-        gesture (gainParam[b], 0.0f);
-        if (rangeParam[b] != nullptr) gesture (rangeParam[b], 0.0f);
-        if (b >= 4) { gesture (bandOnParam[b], 0.0f); }
+        // back to factory settings, so the slot is clean for the next band
+        const juce::String n (b + 1);
+        for (auto id : { "EqGain", "EqDynRange", "EqDynSpectral", "EqDynExt", "EqDynThresh", "EqDynSens", "EqDynAttack", "EqDynRelease", "EqFreq", "EqQ", "EqType" })
+            if (auto* prm = state.getParameter (p + id + n)) gesture (prm, prm->convertFrom0to1 (prm->getDefaultValue()));
+        for (auto id : { b == 0 ? "EqLowShelf" : b == 3 ? "EqHighShelf" : "" })
+            if (auto* prm = state.getParameter (p + id)) gesture (prm, prm->convertFrom0to1 (prm->getDefaultValue()));
+        if (bandOnParam[b] != nullptr) gesture (bandOnParam[b], b < 4 ? 1.0f : 0.0f);
         if (onSelect) onSelect (-1);
     }
     static void gesture (juce::RangedAudioParameter* prm, float v)
@@ -388,7 +402,7 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragBand = hitBand (e.position);
-        if (dragBand < 0) { if (clean && onSelect) onSelect (-1); return; }
+        if (dragBand < 0) { return; }
         if (e.mods.isPopupMenu())   // right-click: 5-8 go away, 1-4 go flat
         {
             if (dragBand != kHp) removeBand (dragBand);
@@ -424,7 +438,7 @@ public:
         }
         updateSolo (e.mods.isShiftDown());
         const int mode = e.mods.isCommandDown() ? 2 : (e.mods.isAltDown() ? 1 : 0);   // 2 = Q, 1 = freq only
-        if (mode != anchorMode) anchor (e);
+        if (mode != anchorMode || std::abs (span - anchorSpan) > 1.0e-3f) anchor (e);   // (the scale moved under the drag)
         const auto r = getLocalBounds().toFloat();
         const float dx = e.position.x - anchorPos.x, dy = e.position.y - anchorPos.y;
         if (mode == 2)
@@ -434,8 +448,8 @@ public:
             return;
         }
         setParam (freqParam[dragBand], juce::jlimit (20.0f, 20000.0f, anchorF * std::pow (1000.0f, dx / r.getWidth())));
-        if (mode == 0)
-            setParam (gainParam[dragBand], juce::jlimit (-18.0f, 18.0f, anchorG - dy / (r.getHeight() * 0.5f * 0.9f) * 20.0f));
+        if (mode == 0 && (! clean || BandType::hasGain (read().typeOf (dragBand))))
+            setParam (gainParam[dragBand], juce::jlimit (-18.0f, 18.0f, anchorG - dy / (r.getHeight() * 0.5f * 0.9f) * span));
     }
 
     void mouseUp (const juce::MouseEvent&) override
@@ -505,7 +519,7 @@ public:
             const juce::String n (b + 1);
             e.dynRange[b] = v ("EqDynRange" + n);
             e.dynSpectral[b] = v ("EqDynSpectral" + n) > 0.5f;
-            if (e.dynSpectral[b]) e.dynRange[b] = -std::abs (e.dynRange[b]);   // spectral bands only ever cut
+            e.type[b] = (int) std::lround (v ("EqType" + n));
             e.freq[b] = v ("EqFreq" + n, e.freq[b]); e.gain[b] = v ("EqGain" + n); e.q[b] = v ("EqQ" + n, 0.7f);
         }
         e.voice = (int) std::lround (v ("EqVoice"));
@@ -543,7 +557,7 @@ public:
         bool same = e.on == shown.on && e.voice == shown.voice && e.lowShelf == shown.lowShelf && e.highShelf == shown.highShelf;
         for (int b = 0; b < EqSettings::kBands && same; ++b)
             same = e.bandOn[b] == shown.bandOn[b] && std::abs (e.freq[b] - shown.freq[b]) < 1.0e-3f && std::abs (e.gain[b] - shown.gain[b]) < 1.0e-4f
-                   && std::abs (e.q[b] - shown.q[b]) < 1.0e-4f && std::abs (e.dynRange[b] - shown.dynRange[b]) < 1.0e-3f && e.dynSpectral[b] == shown.dynSpectral[b];
+                   && std::abs (e.q[b] - shown.q[b]) < 1.0e-4f && std::abs (e.dynRange[b] - shown.dynRange[b]) < 1.0e-3f && e.dynSpectral[b] == shown.dynSpectral[b] && e.type[b] == shown.type[b];
         if (hpfParam != nullptr)
         {
             const float h = hpfHz(), sl = slopeP != nullptr ? slopeP->load() : 1.0f,
@@ -559,7 +573,7 @@ public:
         for (int k = 0; k < SpectralSuppressor::kNodes; ++k)
         {
             const float d = specNow && e.on ? specNow (k) : 0.0f;
-            if (std::abs (d - shownSpec[k]) > 0.05f || (d >= 0.0f && shownSpec[k] < 0.0f)) { shownSpec[k] = d; same = false; }
+            if (std::abs (d - shownSpec[k]) > 0.05f || (std::abs (d) <= 0.0f && std::abs (shownSpec[k]) > 0.0f)) { shownSpec[k] = d; same = false; }
         }
         if (pre != nullptr)
         {
@@ -568,6 +582,38 @@ public:
             if (scFft.pull (*side, sampleRate)) same = false;
         }
         if (! same) { shown = e; repaint(); }
+        if (clean) fitScale();
+    }
+
+    // The dB scale follows the curve: +/-12 normally, +/-20 or +/-36 when something goes past the top or bottom
+    void fitScale()
+    {
+        float need = 0.0f;
+        std::array<double, 61> f;
+        std::array<float, 61> lo {}, hi {};
+        for (int i = 0; i < 61; ++i) f[(size_t) i] = 20.0 * std::pow (1000.0, i / 60.0);
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            if (! exists (shown, b) || ! shown.bandOn[b] || ! BandType::hasGain (shown.typeOf (b))) continue;
+            EqSettings a = shown, z = shown;
+            a.gain[b] = juce::jmin (shown.gain[b], shown.gain[b] + shown.dynRange[b]);
+            z.gain[b] = juce::jmax (shown.gain[b], shown.gain[b] + shown.dynRange[b]);
+            FourBandEQ::addBandResponse (a, b, f.data(), lo.data(), 61, sampleRate);
+            FourBandEQ::addBandResponse (z, b, f.data(), hi.data(), 61, sampleRate);
+            need = juce::jmax (need, std::abs (a.gain[b]), std::abs (z.gain[b]));
+        }
+        for (int i = 0; i < 61; ++i) need = juce::jmax (need, -lo[(size_t) i], hi[(size_t) i]);
+        auto fits = [] (float v) { return v <= 11.5f ? 12.0f : v <= 19.0f ? 20.0f : 36.0f; };
+        const float up = fits (need), down = fits (need * 1.15f);   // zooms back in a little later than it zoomed out
+        if (up > wantSpan) wantSpan = up;
+        else if (down < wantSpan && dragBand < 0) wantSpan = down;   // never zooms in during a drag
+        if (! scaled) { span = wantSpan = up; scaled = true; repaint(); }
+        if (std::abs (span - wantSpan) > 0.001f)
+        {
+            span += 0.3f * (wantSpan - span);
+            if (std::abs (span - wantSpan) < 0.05f) span = wantSpan;
+            repaint();
+        }
     }
 
     void paint (juce::Graphics& g) override
@@ -792,7 +838,7 @@ public:
             if (active)
             {
                 const juce::String txt = (shown.freq[b] >= 1000.0f ? juce::String (shown.freq[b] / 1000.0f, 2) + " kHz" : juce::String ((int) shown.freq[b]) + " Hz")
-                                         + "   " + (shown.gain[b] > 0.05f ? "+" : "") + juce::String (shown.gain[b], 1) + " dB"
+                                         + (BandType::hasGain (shown.typeOf (b)) ? juce::String (shown.gain[b] > 0.05f ? "   +" : "   ") + juce::String (shown.gain[b], 1) + " dB" : "   " + juce::String (BandType::names[shown.typeOf (b)]))
                                          + (qParam[b] != nullptr ? "   Q " + juce::String (shown.q[b], 2) : juce::String())
                                          + (bypassed ? "   OFF" : "")
                                          + (soloing && b == dragBand ? "   SOLO" : "");
@@ -834,7 +880,8 @@ private:
         using L = GlowLookAndFeel;
         const auto r = getLocalBounds().toFloat();
         auto xOf = [&r] (double f) { return r.getX() + r.getWidth() * (float) (std::log (f / 20.0) / std::log (1000.0)); };
-        auto yOf = [&r] (float db) { return r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.1f, 1.1f, db / 20.0f); };
+        auto yOf = [&r, this] (float db) { return r.getCentreY() - r.getHeight() * 0.45f * juce::jlimit (-1.1f, 1.1f, db / span); };
+        const float dbStep = span < 14.0f ? 3.0f : span < 26.0f ? 6.0f : 12.0f;
         g.setGradientFill (juce::ColourGradient (juce::Colour (0xff15130f), 0.0f, r.getY(), juce::Colour (0xff0b0a09), 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, 6.0f);
 
@@ -844,7 +891,7 @@ private:
             g.setColour (juce::Colours::white.withAlpha (0.035f));
             g.drawVerticalLine ((int) xOf (f), r.getY(), r.getBottom());
         }
-        for (float db : { -12.0f, -6.0f, 6.0f, 12.0f }) g.drawHorizontalLine ((int) yOf (db), r.getX(), r.getRight());
+        for (float db = dbStep; db <= span * 1.05f; db += dbStep) for (float v : { db, -db }) g.drawHorizontalLine ((int) yOf (v), r.getX(), r.getRight());
         g.setColour (juce::Colours::white.withAlpha (0.12f));
         g.drawHorizontalLine ((int) yOf (0.0f), r.getX(), r.getRight());
 
@@ -855,7 +902,7 @@ private:
         g.setColour (L::textDim.withAlpha (0.75f));
         for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
             g.drawText (f >= 1000.0 ? juce::String ((int) (f / 1000.0)) + "k" : juce::String ((int) f), juce::Rectangle<float> (xOf (f) - 20.0f, r.getBottom() - 16.0f, 40.0f, 12.0f), juce::Justification::centred);
-        for (int db : { -12, -6, 0, 6, 12 })
+        for (int db = -(int) (span / dbStep + 0.05f) * (int) dbStep; (float) db <= span * 1.05f; db += (int) dbStep)
             g.drawText ((db > 0 ? "+" : "") + juce::String (db), juce::Rectangle<float> (r.getRight() - 34.0f, yOf ((float) db) - 14.0f, 28.0f, 12.0f), juce::Justification::centredRight);
 
         // every band's own shape, then the sum
@@ -875,14 +922,15 @@ private:
         const Curve flat {};
         Curve total {}, livec {};
         bool moving = false;
-        const bool solo = soloing && dragBand >= 0;
+        const int soloed = soloing && dragBand >= 0 ? dragBand : soloBand;
+        const bool solo = soloed >= 0;
         for (int b = 0; b < EqSettings::kBands; ++b)
         {
             if (! exists (shown, b) || ! shown.bandOn[b]) continue;
             Curve c {}, e {}, now {};
             FourBandEQ::addBandResponse (shown, b, f.data(), c.data(), N, sampleRate);
             EqSettings t = shown;
-            const bool dyn = std::abs (shown.dynRange[b]) > 0.05f;
+            const bool dyn = std::abs (shown.dynRange[b]) > 0.05f && BandType::hasGain (shown.typeOf (b));
             if (dyn) { t.gain[b] = shown.gain[b] + shown.dynRange[b]; FourBandEQ::addBandResponse (t, b, f.data(), e.data(), N, sampleRate); }
             if (std::abs (shownDyn[b]) > 0.05f)
             {
@@ -895,7 +943,7 @@ private:
             if (! working (shown, b)) continue;
 
             const bool hot = b == selected || b == hover || b == dragBand;
-            const float dim = ! shown.on ? 0.3f : solo && b != dragBand ? 0.25f : 1.0f;
+            const float dim = ! shown.on ? 0.3f : (solo && b != soloed) || (muteMask >> b & 1) != 0 ? 0.25f : 1.0f;
             const auto col = bandColour (b);
             juce::Path area;   // from flat to the band's curve
             lineOf (c, true, area); lineOf (flat, false, area, true); area.closeSubPath();
@@ -923,7 +971,7 @@ private:
             const int k = juce::jlimit (0, SpectralSuppressor::kNodes - 2, (int) at);
             const float t = (float) juce::jlimit (0.0, 1.0, at - k);
             spec[(size_t) i] = shownSpec[k] + t * (shownSpec[k + 1] - shownSpec[k]);
-            cutting = cutting || spec[(size_t) i] < -0.1f;
+            cutting = cutting || std::abs (spec[(size_t) i]) > 0.1f;
             livec[(size_t) i] += spec[(size_t) i];
         }
         if (cutting && shown.on)
@@ -946,11 +994,11 @@ private:
         {
             if (! exists (shown, b)) continue;
             const bool hot = b == hover || b == dragBand, sel = b == selected, idle = ! working (shown, b) && ! hot && ! sel;
-            const juce::Point<float> pt (xOf (shown.freq[b]), yOf (shown.gain[b]));
+            const juce::Point<float> pt (xOf (shown.freq[b]), yOf (pointDb (shown, b)));
             const auto col = bandColour (b).withMultipliedAlpha (shown.on ? 1.0f : 0.5f);
             const float rad = idle ? 3.5f : hot || sel ? 7.0f : 5.5f;
             const auto dot = juce::Rectangle<float> (2.0f * rad, 2.0f * rad).withCentre (pt);
-            if (idle) { g.setColour (L::textDim.withAlpha (0.55f)); g.fillEllipse (dot); continue; }
+            if (idle) continue;
             if (sel || hot) { g.setColour (L::text.withAlpha (sel ? 0.95f : 0.5f)); g.drawEllipse (dot.expanded (3.0f), 1.6f); }
             if (shown.bandOn[b]) { g.setColour (col); g.fillEllipse (dot); }
             else { g.setColour (L::bg); g.fillEllipse (dot); g.setColour (L::textDim); g.drawEllipse (dot.reduced (0.7f), 1.4f); }
@@ -962,7 +1010,7 @@ private:
             if (hot)
             {
                 const auto txt = (shown.freq[b] >= 1000.0f ? juce::String (shown.freq[b] / 1000.0f, 2) + " kHz" : juce::String ((int) shown.freq[b]) + " Hz")
-                                 + "   " + (shown.gain[b] > 0.05f ? "+" : "") + juce::String (shown.gain[b], 1) + " dB" + (solo && b == dragBand ? "   SOLO" : "");
+                                 + (BandType::hasGain (shown.typeOf (b)) ? juce::String (shown.gain[b] > 0.05f ? "   +" : "   ") + juce::String (shown.gain[b], 1) + " dB" : "   " + juce::String (BandType::names[shown.typeOf (b)])) + (solo && b == soloed ? "   SOLO" : (muteMask >> b & 1) != 0 ? "   MUTED" : "");
                 const auto box = juce::Rectangle<float> (pt.x - 62.0f, pt.y - 32.0f, 124.0f, 17.0f).constrainedWithin (r.reduced (3.0f));
                 g.setColour (juce::Colours::black.withAlpha (0.75f)); g.fillRoundedRectangle (box, 4.0f);
                 g.setColour (L::text); g.setFont (juce::FontOptions (10.5f)); g.drawText (txt, box, juce::Justification::centred);
@@ -1062,9 +1110,9 @@ private:
         if (hpfOn() && pos.getDistanceFrom (hpPoint()) < bestD) { bestD = pos.getDistanceFrom (hpPoint()); best = kHp; }
         for (int b : bands)
         {
-            if (! exists (shown, b)) continue;
+            if (! exists (shown, b) || (clean && b != selected && ! working (shown, b))) continue;
             const float x = r.getX() + r.getWidth() * std::log (shown.freq[b] / 20.0f) / std::log (1000.0f);
-            const float y = r.getCentreY() - r.getHeight() * 0.5f * juce::jlimit (-1.0f, 1.0f, shown.gain[b] / 20.0f) * 0.9f;
+            const float y = r.getCentreY() - r.getHeight() * 0.5f * juce::jlimit (-1.0f, 1.0f, pointDb (shown, b) / span) * 0.9f;
             const float d = pos.getDistanceFrom ({ x, y });
             if (d < bestD) { bestD = d; best = b; }
         }
@@ -1099,7 +1147,8 @@ private:
     juce::Point<float> anchorPos;
     float anchorF = 1000.0f, anchorG = 0.0f, anchorQ = 1.0f;
     int anchorMode = -1;
-    bool soloing = false;
+    float anchorSpan = 20.0f;
+    bool soloing = false, scaled = false;
 
     float valueOf (juce::RangedAudioParameter* prm) const { return prm->convertFrom0to1 (prm->getValue()); }
     void anchor (const juce::MouseEvent& e)
@@ -1108,6 +1157,7 @@ private:
         anchorF = valueOf (freqParam[dragBand]);
         anchorG = valueOf (gainParam[dragBand]);
         anchorQ = qParam[dragBand] != nullptr ? valueOf (qParam[dragBand]) : 1.0f;
+        anchorSpan = span;
         anchorMode = e.mods.isCommandDown() ? 2 : (e.mods.isAltDown() ? 1 : 0);
     }
     void updateSolo (bool want)
@@ -1134,7 +1184,11 @@ public:
         bool* showAnalyser;
     };
 
-    void setSoloHandler (std::function<void (int)> f) override { curve.onSolo = std::move (f); }
+    void setSoloHandler (std::function<void (int)> f) override
+    {
+        soloOut = std::move (f);
+        curve.onSolo = [this] (int b) { if (soloOut) soloOut (b >= 0 ? b : soloBand); };   // Shift-drag borrows it, then hands back
+    }
     EqPanel (juce::AudioProcessorValueTreeState& s, const juce::String& prefix, const juce::String& pathName, Live l)
         : ModulePanel (s, juce::String::fromUTF8 ("GLOW  \xe2\x80\x94  ") + pathName + " EQUALIZER", prefix + "EqOn"),
           state (s), p (prefix), live (std::move (l)), curve (s, prefix), voice (s, prefix + "EqVoice", EqVoice::count)
@@ -1147,118 +1201,181 @@ public:
         headerExtraW = 344;
         curve.clean = true;
         addAndMakeVisible (curve);
-        curve.setTooltip ("Double-click an empty spot: add a band (up to 8). Drag a point: frequency and gain. Cmd-drag or scroll: Q. Option-drag: frequency only. "
-                          "Hold Shift while dragging: solo that band. Double-click a point: bypass it. Option-double-click: gain to 0. Right-click a point: remove it.");
-        curve.onSelect = [this] (int b) { select (b); };
+        curve.onSelect = [this] (int b) { select (b >= 0 ? b : firstWorking()); };
         curve.dynNow = live.dynGain;
         curve.specNow = live.spectralCut;
 
-        analyser.setButtonText ("ANALYSER");
+        analyser.setButtonText ("RTA");
         analyser.setClickingTogglesState (true);
         analyser.setToggleState (*live.showAnalyser, juce::dontSendNotification);
         analyser.setTooltip ("Live spectrum behind the curve. Filled: after the EQ and comp. Thin line: before. Green: the sidechain, when something is routed to it.");
         analyser.onClick = [this] { *live.showAnalyser = analyser.getToggleState(); applyAnalyser(); };
         addAndMakeVisible (analyser);
+        help.setTooltip ("Double-click an empty spot: add a band (up to 8). Drag a point: frequency and gain. Right-click a point: delete it. "
+                         "Double-click a point: bypass it. Cmd-drag or scroll: Q. Option-drag: frequency only. Shift-drag: solo while you drag. "
+                         "The dB scale zooms out by itself when a band goes past +/-12 dB.");
+        addAndMakeVisible (help);
 
-        addChildComponent (strip);
-        for (auto* b : { &prev, &next, &dynamic, &spectral, &remove }) strip.addAndMakeVisible (b);
-        prev.setTooltip ("Previous band"); next.setTooltip ("Next band");
-        prev.onClick = [this] { step (-1); }; next.onClick = [this] { step (1); };
-        remove.setTooltip ("Remove this band");
-        remove.onClick = [this] { if (sel >= 0) curve.removeBand (sel); };
-        dynamic.setTooltip ("Make this band dynamic: it moves only when that part of the sound gets loud. Opens Range, Threshold, Attack and Release.");
-        spectral.setTooltip ("Spectral suppressor: finds the frequencies inside this band that stick out (rings, harshness, whistles) and cuts only those, "
-                             "leaving the rest of the band alone. Range = deepest cut, Sensitivity = how little it takes. The band's shape sets where it may work.");
+        addAndMakeVisible (bar);
+        bar.onPick = [this] (int b)
+        {
+            const auto e = curve.read();
+            if (! EqCurve::exists (e, b)) EqCurve::gesture (state.getParameter (p + "EqBand" + juce::String (b + 1) + "On"), 1.0f);
+            select (b);
+        };
+        for (auto* b : { &solo, &mute, &del, &type, &dynamic, &spectral }) bar.addAndMakeVisible (b);
+        solo.setColour (juce::TextButton::buttonOnColourId, GlowLookAndFeel::yellow);
+        mute.setColour (juce::TextButton::buttonOnColourId, GlowLookAndFeel::red);
+        solo.setTooltip ("Solo: hear only the part of the sound this band works on. For listening only: it isn't saved, and it switches off when you close this window.");
+        mute.setTooltip ("Mute: hear everything except the part of the sound this band works on. For listening only, like Solo. (To switch the band's EQ off, use ON.)");
+        solo.onClick = [this] { soloBand = soloBand == sel ? -1 : sel; listen(); };
+        mute.onClick = [this] { if (sel >= 0) { muteMask ^= 1 << sel; listen(); } };
+        type.setTooltip ("Band type: bell, shelves, tilt, low and high cut, notch, band pass, all pass");
+        type.onClick = [this] { pickType(); };
+        del.setTooltip ("Delete this band (or right-click its point)");
+        del.onClick = [this] { if (sel >= 0) curve.removeBand (sel); };
+        dynamic.setTooltip ("Dynamic: the band moves only when that part of the sound gets loud");
+        spectral.setTooltip ("Spectral: finds the frequencies inside this band that stick out (rings, harshness, whistles) and moves only those, "
+                             "leaving the rest of the band alone. The band's shape sets where it may work.");
         dynamic.onClick = [this] { setMode (isDynamic() && ! isSpectral() ? 0 : 1); };
         spectral.onClick = [this] { setMode (isSpectral() ? 0 : 2); };
         applyAnalyser();
-        const auto e = curve.read();   // open on the first band that's doing something
-        for (int b = 0; b < EqSettings::kBands && sel < 0; ++b) if (EqCurve::working (e, b)) select (b);
+        select (0);                 // sets every control up once
+        select (firstWorking());    // then open on the first band that's doing something
     }
     ~EqPanel() override { tapsOn (false); }
+
+    void setMuteHandler (std::function<void (int)> f) override { onMutes = std::move (f); }
 
     void refresh() override
     {
         curve.refresh();
-        if (sel < 0) return;
-        if (isDynamic() != stripDynamic || isSpectral() != stripSpectral) layoutStrip();
-        const bool lost = ext.button.getToggleState() && ! live.hasSidechain();
-        ext.button.setButtonText (lost ? "NO INPUT" : "SIDECHAIN");
-        dodge();
+        const auto e = curve.read();
+        // a band that's gone (deleted, undo, a preset) can't stay soloed or muted
+        int keep = muteMask;
+        for (int b = 0; b < EqSettings::kBands; ++b) if (! EqCurve::working (e, b) && b != sel) keep &= ~(1 << b);
+        if (keep != muteMask || (soloBand >= 0 && soloBand != sel && ! EqCurve::working (e, soloBand)))
+        {
+            muteMask = keep;
+            if (soloBand >= 0 && ! EqCurve::working (e, soloBand)) soloBand = -1;
+            listen();
+        }
+        bar.show (e, sel, soloBand, muteMask);
+        if (sel >= 0 && (isDynamic() != shownDynamic || isSpectral() != shownSpectral || e.typeOf (sel) != shownType)) styleBar();
+        ext.button.setAlpha (ext.button.getToggleState() && ! live.hasSidechain() ? 0.45f : 1.0f);
     }
 
     void select (int b)
     {
-        if (b == sel) return;
+        if (b == sel && bound) return;
         sel = b;
         curve.selected = b;
-        strip.setVisible (b >= 0);
         // let go of the old band's parameters before the knobs move
         for (auto* k : { &freq, &gain, &q, &range, &thresh, &sens, &attack, &release }) k->attach.reset();
-        ext.attach.reset(); shelf.attach.reset(); power.attach.reset();
-        if (b < 0) { curve.repaint(); return; }
-
-        const juce::String n (b + 1), B = "Band " + n + ": ";
-        const EqSettings def;
-        strip.colour = EqCurve::bandColour (b);
-        strip.title = n;
-        freq.setup (strip, state, p + "EqFreq" + n, "FREQ", def.freq[b], 10.0f);
-        gain.setup (strip, state, p + "EqGain" + n, "GAIN", 0.0, 10.0f);
-        q.setup (strip, state, p + "EqQ" + n, "Q", def.q[b], 10.0f);
-        range.setup (strip, state, p + "EqDynRange" + n, "RANGE", 0.0, 10.0f);
-        thresh.setup (strip, state, p + "EqDynThresh" + n, "THRESHOLD", def.dynThresh[b], 10.0f);
-        sens.setup (strip, state, p + "EqDynSens" + n, "SENSITIVITY", 50.0, 10.0f);
-        attack.setup (strip, state, p + "EqDynAttack" + n, "ATTACK", def.dynAttack[b], 10.0f);
-        release.setup (strip, state, p + "EqDynRelease" + n, "RELEASE", def.dynRelease[b], 10.0f);
-        ext.setup (strip, state, p + "EqDynExt" + n, "SIDECHAIN");
-        power.setup (strip, state, p + "EqBand" + n + "On", "ON");
-        if (b == 0 || b == 3) shelf.setup (strip, state, p + (b == 0 ? "EqLowShelf" : "EqHighShelf"), "SHELF");
-        freq.tip (B + "frequency");
-        gain.tip (B + "boost or cut");
-        q.tip (B + "width: low Q = broad, high Q = narrow");
-        range.tip (B + "how far it moves when that part of the sound gets loud: down = it ducks, up = it expands");
-        thresh.tip (B + "how loud that part of the spectrum has to get before the band starts moving");
-        sens.tip (B + "how little a frequency has to stick out from its surroundings before it gets cut. Low = only what really rings, high = nearly everything.");
-        attack.tip (B + "how fast it moves");
-        release.tip (B + "how fast it comes back");
-        power.button.setTooltip (B + "in or out");
-        ext.button.setTooltip (B + "listen to the external sidechain instead of this track. Route the kick to Glow's sidechain input, and this band ducks whenever the kick hits.");
-        shelf.button.setTooltip (B + "shelf (on) or bell (off)");
-        layoutStrip();
+        ext.attach.reset(); power.attach.reset();
+        if (b >= 0)
+        {
+            const juce::String n (b + 1), B = "Band " + n + ": ";
+            const EqSettings def;
+            freq.setup (bar, state, p + "EqFreq" + n, "FREQ", def.freq[b], 9.5f);
+            gain.setup (bar, state, p + "EqGain" + n, "GAIN", 0.0, 9.5f);
+            q.setup (bar, state, p + "EqQ" + n, "Q", def.q[b], 9.5f);
+            range.setup (bar, state, p + "EqDynRange" + n, "RANGE", 0.0, 9.5f);
+            thresh.setup (bar, state, p + "EqDynThresh" + n, "THR", def.dynThresh[b], 9.5f);
+            sens.setup (bar, state, p + "EqDynSens" + n, "SENS", 50.0, 9.5f);
+            attack.setup (bar, state, p + "EqDynAttack" + n, "ATK", def.dynAttack[b], 9.5f);
+            release.setup (bar, state, p + "EqDynRelease" + n, "REL", def.dynRelease[b], 9.5f);
+            for (auto* k : { &freq, &gain, &q, &range, &thresh, &sens, &attack, &release })
+            {
+                k->slider.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+                k->slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 66, 14);
+            }
+            ext.setup (bar, state, p + "EqDynExt" + n, "SC");
+            power.setup (bar, state, p + "EqBand" + n + "On", "ON");
+            freq.tip (B + "frequency");
+            gain.tip (B + "boost or cut");
+            q.tip (B + "width: low Q = broad, high Q = narrow");
+            thresh.tip (B + "threshold: how loud that part of the spectrum has to get before the band starts moving");
+            sens.tip (B + "sensitivity: how little a frequency has to stick out before it gets moved. Low = only what really rings, high = nearly everything.");
+            attack.tip (B + "attack: how fast it moves");
+            release.tip (B + "release: how fast it comes back");
+            power.button.setTooltip (B + "its EQ in or out");
+            ext.button.setTooltip (B + "sidechain: listen to the external sidechain instead of this track. Route the kick to Glow's sidechain input, and this band ducks whenever the kick hits. "
+                                       "Dim while on = nothing is routed to the sidechain.");
+            bound = true;
+        }
+        styleBar();
+        listen();
         curve.repaint();
     }
 
 protected:
     void layoutContent (juce::Rectangle<int> r) override
     {
-        curve.setBounds (r);
-        analyser.setBounds (r.getX() + 10, r.getY() + 10, 92, 22);
-        layoutStrip();
+        bar.setBounds (r.removeFromBottom (kBarH));
+        curve.setBounds (r.withTrimmedBottom (6));
+        analyser.setBounds (r.getX() + 8, r.getY() + 8, 40, 18);
+        help.setBounds (r.getX() + 52, r.getY() + 8, 20, 18);
+        layoutBar();
     }
 
 private:
-    // the floating controls for the selected point
-    struct Strip : public juce::Component
+    static constexpr int kBarH = 68;
+
+    // The fixed control bar under the graph: band buttons on the left, the picked band's controls after them.
+    struct Bar : public juce::Component, public juce::SettableTooltipClient
     {
-        juce::Colour colour;
-        juce::String title;
+        std::function<void (int)> onPick;
+        Bar() { setTooltip ("Pick a band to edit. Dim = not in use: clicking it adds that band."); }
+        void show (const EqSettings& now, int s, int so, int mu)
+        {
+            bool same = s == sel && so == soloB && mu == muted && now.on == e.on;
+            for (int b = 0; b < EqSettings::kBands && same; ++b) same = now.bandOn[b] == e.bandOn[b] && EqCurve::working (now, b) == EqCurve::working (e, b);
+            e = now; sel = s; soloB = so; muted = mu;
+            if (! same) repaint (0, 0, 120, getHeight());
+        }
+        static juce::Rectangle<float> chip (int b) { return juce::Rectangle<float> (20.0f, 20.0f).withPosition (12.0f + 26.0f * (float) (b % 4), b < 4 ? 11.0f : 37.0f); }
+        void mouseDown (const juce::MouseEvent& m) override
+        {
+            for (int b = 0; b < EqSettings::kBands; ++b) if (chip (b).expanded (3.0f).contains (m.position) && onPick) { onPick (b); return; }
+        }
         void paint (juce::Graphics& g) override
         {
-            const auto r = getLocalBounds().toFloat().reduced (1.0f);
-            g.setColour (juce::Colour (0xee1a1814));
-            g.fillRoundedRectangle (r, 9.0f);
-            g.setColour (GlowLookAndFeel::edge.brighter (0.25f));
-            g.drawRoundedRectangle (r, 9.0f, 1.0f);
-            g.setColour (colour);
-            g.fillEllipse (juce::Rectangle<float> (20.0f, 20.0f).withCentre ({ 58.0f, 23.0f }));
-            g.setColour (GlowLookAndFeel::bg);
-            g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
-            g.drawText (title, juce::Rectangle<float> (20.0f, 20.0f).withCentre ({ 58.0f, 23.0f }), juce::Justification::centred);
+            using L = GlowLookAndFeel;
+            const auto r = getLocalBounds().toFloat().reduced (0.5f);
+            g.setColour (juce::Colour (0xff1a1814)); g.fillRoundedRectangle (r, 6.0f);
+            g.setColour (L::edge); g.drawRoundedRectangle (r, 6.0f, 1.0f);
+            g.setColour (L::edge);
+            for (int x : lines) g.drawVerticalLine (x, 10.0f, r.getBottom() - 10.0f);
+            g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            for (int b = 0; b < EqSettings::kBands; ++b)
+            {
+                const auto c = chip (b);
+                const auto col = EqCurve::bandColour (b);
+                const bool used = EqCurve::working (e, b), on = used && e.bandOn[b] && (muted >> b & 1) == 0;
+                if (on) { g.setColour (col); g.fillEllipse (c.reduced (1.0f)); }
+                else    { g.setColour (used ? col.withAlpha (0.7f) : L::edge.brighter (0.2f)); g.drawEllipse (c.reduced (1.5f), 1.2f); }
+                g.setColour (on ? L::bg : used ? col : L::textDim.withAlpha (0.7f));
+                g.drawText (juce::String (b + 1), c, juce::Justification::centred);
+                if (b == sel)   { g.setColour (L::text); g.drawEllipse (c.expanded (1.5f), 1.4f); }
+                if (b == soloB) { g.setColour (L::yellow); g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre (c.getTopRight().translated (-2.0f, 2.0f))); }
+                if ((muted >> b & 1) != 0) { g.setColour (L::red); g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre (c.getTopRight().translated (-2.0f, 2.0f))); }
+            }
         }
+        std::vector<int> lines;
+    private:
+        EqSettings e;
+        int sel = -1, soloB = -1, muted = 0;
     };
 
-    bool isDynamic() const { return sel >= 0 && std::abs (state.getRawParameterValue (p + "EqDynRange" + juce::String (sel + 1))->load()) > 0.05f; }
+    int firstWorking() const
+    {
+        const auto e = curve.read();
+        for (int b = 0; b < EqSettings::kBands; ++b) if (EqCurve::working (e, b)) return b;
+        return -1;
+    }
 
+    bool isDynamic() const { return sel >= 0 && std::abs (state.getRawParameterValue (p + "EqDynRange" + juce::String (sel + 1))->load()) > 0.05f; }
     bool isSpectral() const { return isDynamic() && state.getRawParameterValue (p + "EqDynSpectral" + juce::String (sel + 1))->load() > 0.5f; }
 
     void setMode (int m)   // 0 = static, 1 = dynamic (the whole band moves), 2 = spectral
@@ -1269,67 +1386,97 @@ private:
         const float now = rp->convertFrom0to1 (rp->getValue());
         if (std::abs (now) > 0.05f) lastRange[sel] = now;
         EqCurve::gesture (sp, m == 2 ? 1.0f : 0.0f);
-        EqCurve::gesture (rp, m == 0 ? 0.0f : m == 2 ? -std::abs (lastRange[sel]) : lastRange[sel]);
-        layoutStrip();
+        EqCurve::gesture (rp, m == 0 ? 0.0f : lastRange[sel]);
+        styleBar();
     }
 
-    void step (int dir)
+    // solo / mute: tell the DSP and the graph
+    void listen()
     {
-        const auto e = curve.read();
-        for (int i = 1; i <= EqSettings::kBands; ++i)
+        curve.soloBand = soloBand; curve.muteMask = muteMask;
+        if (soloOut) soloOut (soloBand);
+        if (onMutes) onMutes (muteMask);
+        solo.setToggleState (sel >= 0 && soloBand == sel, juce::dontSendNotification);
+        mute.setToggleState (sel >= 0 && (muteMask >> sel & 1) != 0, juce::dontSendNotification);
+        curve.repaint();
+    }
+
+    void pickType()
+    {
+        if (sel < 0) return;
+        const int now = curve.read().typeOf (sel), band = sel;
+        juce::PopupMenu m;
+        m.setLookAndFeel (&getLookAndFeel());
+        for (int t = 0; t < BandType::count; ++t)
         {
-            const int b = (sel + dir * i + 8 * EqSettings::kBands) % EqSettings::kBands;
-            if (EqCurve::working (e, b)) { select (b); return; }
+            if (t == BandType::lowCut12 || t == BandType::notch) m.addSeparator();
+            m.addItem (t + 1, BandType::names[t], true, t == now);
         }
+        juce::Component::SafePointer<EqPanel> self (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&type).withParentComponent (getTopLevelComponent()),
+                         [self, band] (int id) { if (self != nullptr && id > 0) self->setType (band, id - 1); });
+    }
+public:
+    void setType (int band, int t)
+    {
+        const juce::String n (band + 1);
+        // bands 1 and 4 keep using their own Shelf switch for the shelf they've always had
+        const bool own = (band == 0 && t == BandType::lowShelf) || (band == 3 && t == BandType::highShelf);
+        if (band == 0 || band == 3) EqCurve::gesture (state.getParameter (p + (band == 0 ? "EqLowShelf" : "EqHighShelf")), own ? 1.0f : 0.0f);
+        EqCurve::gesture (state.getParameter (p + "EqType" + n), own ? 0.0f : (float) t);
+        // a sensible starting width: flat for the cuts, narrow for a notch
+        const float q0 = t >= BandType::lowCut12 && t <= BandType::highCut24 ? 0.707f : t == BandType::notch ? 4.0f : 0.0f;
+        if (q0 > 0.0f) EqCurve::gesture (state.getParameter (p + "EqQ" + n), q0);
+        if (auto* on = state.getParameter (p + "EqOn"); on->getValue() < 0.5f) EqCurve::gesture (on, 1.0f);
+        styleBar();
+    }
+private:
+    // Every control has one fixed place; nothing moves when the band or mode changes, it only dims.
+    void layoutBar()
+    {
+        if (bar.getWidth() <= 0) return;
+        constexpr int bh = 21, y1 = 11, y2 = 36;
+        int x = 124;
+        bar.lines = { x };
+        x += 10;
+        power.button.setBounds (x, y1, 34, bh); solo.setBounds (x + 38, y1, 26, bh); mute.setBounds (x + 68, y1, 26, bh);
+        type.setBounds (x, y2, 56, bh); del.setBounds (x + 60, y2, 34, bh);
+        x += 104; bar.lines.push_back (x); x += 6;
+        const int kw = juce::jlimit (60, 84, (bar.getWidth() - x - 118 - 12) / 7);
+        auto put = [&] (Knob& k) { k.place ({ x, 4, kw, kBarH - 7 }, 11); };
+        for (auto* k : { &freq, &gain, &q }) { put (*k); x += kw; }
+        x += 6; bar.lines.push_back (x); x += 10;
+        dynamic.setBounds (x, y1, 42, bh); spectral.setBounds (x + 46, y1, 46, bh);
+        ext.button.setBounds (x, y2, 42, bh);
+        x += 98;
+        put (range); x += kw;
+        put (thresh); put (sens); x += kw;
+        put (attack); x += kw;
+        put (release);
+        styleBar();
     }
 
-    void layoutStrip()
+    void styleBar()
     {
-        if (sel < 0 || curve.getWidth() <= 0) return;
-        const bool dyn = stripDynamic = isDynamic(), spec = stripSpectral = isSpectral();
-        constexpr int H = 116, kw = 78;
-        const int W = 108 + 3 * kw + 112 + (dyn ? 4 * kw : 0) + 28;
-        strip.setSize (W, H);
-        prev.setBounds (12, 13, 26, 20); next.setBounds (78, 13, 26, 20);
-        const bool canShelf = sel == 0 || sel == 3;
-        power.button.setBounds (12, 46, 92, 24);
-        shelf.button.setVisible (canShelf); shelf.button.setBounds (12, 76, 92, 24);
-        int x = 110;
-        for (auto* k : { &freq, &gain, &q }) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
-        dynamic.setBounds (x + 6, 14, 98, 24);
-        spectral.setBounds (x + 6, 45, 98, 24);
+        const bool any = sel >= 0;
+        const int t = shownType = any ? curve.read().typeOf (sel) : 0;
+        const bool gains = BandType::hasGain (t);
+        shownDynamic = isDynamic(); shownSpectral = isSpectral();
+        const bool dyn = shownDynamic && gains, spec = shownSpectral && gains;
+        auto dim = [] (Knob& k, bool on) { k.slider.setAlpha (on ? 1.0f : 0.3f); k.label.setAlpha (on ? 1.0f : 0.4f); };
+        dim (freq, any); dim (gain, any && gains); dim (q, any && BandType::hasQ (t));
+        for (auto* k : { &freq, &gain, &q }) k->slider.setEnabled (any);
+        gain.slider.setEnabled (any && gains);
+        for (auto* k : { &range, &thresh, &sens, &attack, &release }) { dim (*k, dyn); k->slider.setEnabled (any && gains); }
+        sens.slider.setVisible (spec); sens.label.setVisible (spec);
+        thresh.slider.setVisible (! spec); thresh.label.setVisible (! spec);
+        for (auto* b : { &power.button, &solo, &mute, &del, &type }) { b->setEnabled (any); b->setAlpha (any ? 1.0f : 0.35f); }
+        for (juce::Button* b : { (juce::Button*) &dynamic, (juce::Button*) &spectral, (juce::Button*) &ext.button }) { b->setEnabled (any && gains); b->setAlpha (any && gains ? 1.0f : 0.35f); }
+        type.setButtonText (BandType::shortNames[t]);
         dynamic.setToggleState (dyn && ! spec, juce::dontSendNotification);
         spectral.setToggleState (spec, juce::dontSendNotification);
-        ext.button.setVisible (dyn); ext.button.setBounds (x + 6, 76, 98, 24);
-        x += 112;
-        auto* second = spec ? &sens : &thresh;
-        auto* unused = spec ? &thresh : &sens;
-        unused->slider.setVisible (false); unused->label.setVisible (false);
-        for (auto* k : { &range, second, &attack, &release })
-        {
-            k->slider.setVisible (dyn); k->label.setVisible (dyn);
-            if (dyn) { k->place ({ x, 10, kw, H - 18 }, 14); x += kw; }
-        }
-        remove.setBounds (W - 26, 8, 18, 18);
-        atTop = false;
-        placeStrip();
-        dodge();
-        strip.repaint();
-    }
-    void placeStrip()
-    {
-        const auto c = curve.getBounds();
-        strip.setTopLeftPosition (c.getCentreX() - strip.getWidth() / 2, atTop ? c.getY() + 10 : c.getBottom() - 24 - strip.getHeight());
-    }
-    // sits at the bottom, and hops to the top while the selected point is underneath it
-    void dodge()
-    {
-        const auto at = curve.getPosition().toFloat();
-        const auto c = curve.getBounds();
-        const auto low = strip.getBounds().withY (c.getBottom() - 24 - strip.getHeight()).toFloat();
-        const auto zone = low.expanded (atTop ? 26.0f : 12.0f);
-        const bool want = zone.contains (curve.pointOf (sel) + at) || zone.contains (curve.pointOf (sel, true) + at);
-        if (want != atTop) { atTop = want; placeStrip(); }
+        range.tip (spec ? "How far it moves what sticks out: below 0 cuts it (smooths rings and harshness), above 0 lifts it (more bite and detail)"
+                        : "How far the band moves when that part of the sound gets loud: below 0 it ducks, above 0 it expands");
     }
 
     void tapsOn (bool on) { for (auto* t : { live.pre, live.post, live.sidechain }) t->setOn (on); }
@@ -1346,14 +1493,15 @@ private:
     Live live;
     EqCurve curve;
     ChoiceButtons voice;
-    juce::TextButton analyser;
-    Strip strip;
-    juce::TextButton prev { "<" }, next { ">" }, dynamic { "DYNAMIC" }, spectral { "SPECTRAL" }, remove { "x" };
+    juce::TextButton analyser, help { "?" };
+    Bar bar;
+    juce::TextButton solo { "S" }, mute { "M" }, del { "DEL" }, type { "BELL" }, dynamic { "DYN" }, spectral { "SPEC" };
     Knob freq, gain, q, range, thresh, sens, attack, release;
-    ToggleParam ext, shelf, power;
+    ToggleParam ext, power;
+    std::function<void (int)> soloOut, onMutes;
     float lastRange[EqSettings::kBands] { -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f, -6.0f };
-    int sel = -1;
-    bool stripDynamic = false, stripSpectral = false, atTop = false;
+    int sel = -1, soloBand = -1, muteMask = 0, shownType = 0;
+    bool bound = false, shownDynamic = false, shownSpectral = false;
 };
 
 //==============================================================================

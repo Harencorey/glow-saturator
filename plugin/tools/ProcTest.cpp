@@ -83,6 +83,24 @@ int main()
         std::printf ("sidechain: unrouted %.2f dB, silent key %.2f dB, loud key %.2f dB  %s\n", off, idle, hit, good ? "OK" : "FAIL");
         ok &= good;
     }
+    {   // band types: the picker, the older Shelf switches, and delete putting everything back
+        GlowProcessor p;
+        bool keepOn = false;
+        EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), 48000.0,
+                       [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &keepOn });
+        panel.setSize (1100, 440);
+        EqCurve c (p.apvts, "wet"); c.clean = true;
+        auto shelfSwitch = [&p] (const char* id) { return p.apvts.getRawParameterValue (id)->load() > 0.5f; };
+        bool good = c.read().typeOf (0) == BandType::lowShelf && c.read().typeOf (3) == BandType::highShelf;   // as always
+        for (int b = 0; b < EqSettings::kBands; ++b)
+            for (int t = BandType::count - 1; t >= 0; --t) { panel.select (b); panel.setType (b, t); panel.refresh(); good = good && c.read().typeOf (b) == t; }
+        good = good && ! shelfSwitch ("wetEqLowShelf") && ! shelfSwitch ("wetEqHighShelf");
+        panel.setType (0, BandType::lowShelf); good = good && shelfSwitch ("wetEqLowShelf") && c.read().type[0] == 0;
+        panel.setType (5, BandType::notch); c.removeBand (5); c.removeBand (0);
+        good = good && c.read().typeOf (5) == BandType::bell && ! EqCurve::working (c.read(), 5) && c.read().typeOf (0) == BandType::lowShelf;
+        std::printf ("EQ band types: all 11 on all 8 bands, old shelf switches in step  %s\n", good ? "OK" : "FAIL");
+        ok &= good;
+    }
     {   // the EQ window: adding, selecting and removing points
         GlowProcessor p;
         EqCurve c (p.apvts, "wet");
@@ -93,8 +111,9 @@ int main()
         for (int i = 0; i < 8; ++i)
         {
             const juce::Point<float> pos (80.0f + 110.0f * (float) i, 120.0f);
-            c.addBand (pos); c.refresh();
+            c.addBand (pos);
             good = good && count() == i + 1 && c.pointOf (picked).getDistanceFrom (pos) < 1.5f;   // lands where it was clicked
+            for (int k = 0; k < 40; ++k) c.refresh();   // (now the dB scale may zoom)
         }
         picked = -99; c.addBand ({ 500.0f, 300.0f });
         good = good && picked == -99 && count() == 8;   // full: nothing happens
@@ -111,7 +130,6 @@ int main()
                     c.mouseDown (ev);
                     if (clicks == 2) c.mouseDoubleClick (ev);
                     c.mouseUp (ev);
-                    c.refresh();
                 }
             };
             dbl ({ 610.0f, 330.0f });

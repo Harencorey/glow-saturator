@@ -58,6 +58,7 @@ public:
     // meters (message thread)
     float takeInPeak (int c) { return dsp.takeInPeak (c); }
     float takeOutPeak (int c) { return dsp.takeOutPeak (c); }
+    void setEqMutes (int path, int mask) { dsp.setEqMutes (path, mask); }
     void setEqSolo (int path, int band) { dsp.setEqSolo (path, band); }
     void nudgeAutoGain() { dsp.requestAutoRematch(); }
     float dryGainReductionDb() const { return dsp.dryGainReductionDb(); }
@@ -96,7 +97,7 @@ private:
     {
         std::atomic<float>* eqOn = nullptr;
         std::atomic<float>* f[EqSettings::kBands] {}, * g[EqSettings::kBands] {}, * q[EqSettings::kBands] {}, * bandOn[EqSettings::kBands] {};
-        std::atomic<float>* dR[EqSettings::kBands] {}, * dT[EqSettings::kBands] {}, * dA[EqSettings::kBands] {}, * dRel[EqSettings::kBands] {}, * dX[EqSettings::kBands] {}, * dS[EqSettings::kBands] {}, * dN[EqSettings::kBands] {};
+        std::atomic<float>* dR[EqSettings::kBands] {}, * dT[EqSettings::kBands] {}, * dA[EqSettings::kBands] {}, * dRel[EqSettings::kBands] {}, * dX[EqSettings::kBands] {}, * dS[EqSettings::kBands] {}, * dN[EqSettings::kBands] {}, * type[EqSettings::kBands] {};
         std::atomic<float>* compExt = nullptr;
         std::atomic<float>* lowShelf = nullptr, * highShelf = nullptr;
         std::atomic<float>* compOn = nullptr, * in = nullptr, * atk = nullptr, * rel = nullptr;

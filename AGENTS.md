@@ -13,7 +13,7 @@ JUCE 8 / C++17 plug-in (AU, VST3, Standalone). All audio code is in `plugin/Sour
 ## Build and test (Linux or Mac)
     cd plugin && cmake -B build-linux -DCMAKE_BUILD_TYPE=Release -DGLOW_BUILD_TOOLS=ON && cmake --build build-linux && cd ..
     python3 measure/test_voices.py <GlowRender from the previous release>   # old circuits must null exactly
-    python3 measure/test_dynamics.py; python3 measure/test_spectral.py; python3 measure/test_strips.py; python3 measure/test_coherence.py; python3 measure/test_switching.py
+    python3 measure/test_dynamics.py; python3 measure/test_spectral.py; python3 measure/test_keep_lows.py; python3 measure/test_types.py; python3 measure/test_strips.py; python3 measure/test_coherence.py; python3 measure/test_switching.py
     plugin/build-linux/GlowProcTest_artefacts/Release/GlowProcTest          # sessions, presets, sidechain, EQ window
 
 (The Python tests expect the folder `/tmp/claude-0/ph` to exist, and numpy, scipy and soundfile.)
