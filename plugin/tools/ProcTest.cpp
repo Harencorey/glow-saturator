@@ -2,6 +2,7 @@
 // at the reported latency both when processing and when bypassed, including across a toggle.
 #include "PluginProcessor.h"
 #include "ModulePanels.h"
+#include "ParamsV0133.h"
 
 static int impulsePosition (const juce::AudioBuffer<float>& b, int ch)
 {
@@ -86,7 +87,7 @@ int main()
     {   // band types: the picker, the older Shelf switches, and delete putting everything back
         GlowProcessor p;
         bool keepOn = false;
-        EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), 48000.0,
+        EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [] { return 48000.0; },
                        [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &keepOn });
         panel.setSize (1100, 440);
         EqCurve c (p.apvts, "wet"); c.clean = true;
@@ -355,6 +356,95 @@ int main()
             auto* op = fresh.apvts.getParameter ("output");
             check (std::abs (op->getValue() - 0.5f) < 1e-6f && std::abs (op->convertFrom0to1 (1.0f) - 24.0f) < 1e-4f,
                    "Output: -24..+24 dB, 0 dB at the middle (knob straight up)");
+        }
+    }
+
+    // ---- compatibility with v0.1.33, and what the window leaves behind ----
+    {
+        auto check = [&ok] (bool c, const char* what) { std::printf ("  %-62s %s\n", what, c ? "OK" : "FAIL"); ok &= c; };
+        std::printf ("compatibility and window:\n");
+        {
+            GlowProcessor p; int old = 0, wrong = 0;
+            for (auto* prm : p.getParameters())
+            {
+                const auto id = dynamic_cast<juce::RangedAudioParameter*> (prm)->getParameterID();
+                const bool was = std::any_of (std::begin (kParamsV0133), std::end (kParamsV0133), [&id] (const char* o) { return id == o; });
+                old += was; wrong += was ? prm->getVersionHint() != 1 : prm->getVersionHint() < 2;
+            }
+            check (old == (int) std::size (kParamsV0133) && wrong == 0, "AU automation: v0.1.33's 84 parameters on hint 1, all others after");
+        }
+        auto raw = [] (GlowProcessor& pr, const char* id) { return pr.apvts.getRawParameterValue (id)->load(); };
+        auto set = [] (GlowProcessor& pr, const char* id, float v) { auto* rp = pr.apvts.getParameter (id); rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); rp->endChangeGesture(); };
+        auto reload = [] (const juce::XmlElement& x) { auto t = std::make_unique<GlowProcessor>(); juce::MemoryBlock mb; juce::AudioProcessor::copyXmlToBinary (x, mb); t->setStateInformation (mb.getData(), (int) mb.getSize()); return t; };
+        auto without = [] (GlowProcessor& pr, std::function<bool (const juce::String&)> drop)
+        {
+            auto x = pr.apvts.copyState().createXml(); juce::Array<juce::XmlElement*> gone;
+            for (auto* e : x->getChildWithTagNameIterator ("PARAM")) if (drop (e->getStringAttribute ("id"))) gone.add (e);
+            for (auto* e : gone) x->removeChildElement (e, true);
+            return x;
+        };
+        auto newer = [] (const juce::String& id) { return std::none_of (std::begin (kParamsV0133), std::end (kParamsV0133), [&id] (const char* o) { return id == o; }); };
+        {   // IRON + Keep Lows
+            GlowProcessor p; set (p, "driveType", 1); set (p, "odd", 90);
+            check (raw (p, "ironLowsMatch") > 0.5f, "Iron + Keep Lows: a new instance has the right level");
+            auto s33 = reload (*without (p, newer)), test4 = reload (*without (p, [] (const juce::String& id) { return id == "ironLowsMatch"; }));
+            check (raw (*s33, "ironLowsMatch") < 0.5f, "  a v0.1.33 session keeps the level it was mixed with");
+            check (raw (*test4, "ironLowsMatch") > 0.5f, "  a 0.1.33.4 test-build session keeps the right level it had");
+            auto again = reload (*s33->apvts.copyState().createXml());
+            check (raw (*again, "ironLowsMatch") < 0.5f, "  and still does after saving it here");
+            // A/B and undo carry it like any other setting
+            s33->switchAB (1); set (*s33, "ironLowsMatch", 1); s33->switchAB (0); const bool a = raw (*s33, "ironLowsMatch") < 0.5f; s33->switchAB (1);
+            check (a && raw (*s33, "ironLowsMatch") > 0.5f, "  A/B: each side keeps its own");
+            s33->undoManager.clearUndoHistory(); s33->undoManager.beginNewTransaction(); set (*s33, "ironLowsMatch", 0); s33->apvts.copyState(); s33->undoManager.undo();
+            check (raw (*s33, "ironLowsMatch") > 0.5f, "  undo brings it back");
+            const juce::String name = "ProcTest Old Preset"; const auto file = PresetManager::userFolder().getChildFile (name + PresetManager::kExt);
+            p.presets.save (name);
+            auto x = juce::XmlDocument::parse (file); juce::Array<juce::XmlElement*> gone;
+            for (auto* e : x->getChildWithTagNameIterator ("PARAM")) if (newer (e->getStringAttribute ("id"))) gone.add (e);
+            for (auto* e : gone) x->removeChildElement (e, true);
+            x->writeTo (file); p.presets.load ("Default"); const bool def = raw (p, "ironLowsMatch") > 0.5f; p.presets.load (name);
+            check (def && raw (p, "ironLowsMatch") < 0.5f && raw (p, "odd") > 89.0f && raw (p, "wetEqVoice") < 0.5f, "  a v0.1.33 user preset does too");
+            p.presets.remove (name);
+        }
+        {   // closing the whole window lets go of every solo and mute (heard, not just read back)
+            auto level = [] (GlowProcessor& p)
+            {
+                juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer m; juce::Random r (5); double sum = 0;
+                for (int k = 0; k < 40; ++k)
+                {
+                    for (int i = 0; i < 512; ++i) for (int c = 0; c < 2; ++c) b.setSample (c, i, 0.1f * (r.nextFloat() - 0.5f));
+                    p.processBlock (b, m); if (k >= 20) sum += b.getRMSLevel (0, 0, 512);
+                }
+                return juce::Decibels::gainToDecibels ((float) sum / 20.0f);
+            };
+            bool good = true, heard = true;
+            for (int what = 0; what < 4; ++what)
+            {
+                GlowProcessor p; set (p, "autoGain", 0); p.setPlayConfigDetails (2, 2, 48000.0, 512); p.prepareToPlay (48000.0, 512);
+                const float before = level (p);
+                std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+                if (what == 0) p.setEqSolo (2, 0);                       // S
+                if (what == 1) p.setEqMutes (2, 8);                      // M
+                if (what == 2) p.setEqSolo (3, 1);                       // Shift-drag on the pre EQ, mouse still down
+                if (what == 3) { p.setEqSolo (1, 2); p.setEqMutes (1, 3); }
+                heard = heard && std::abs (level (p) - before) > 1.0f;
+                ed.reset(); level (p);
+                good = good && std::abs (level (p) - before) < 0.05f;
+            }
+            check (heard && good, "closing the window ends every solo and mute, Shift-drag too");
+        }
+        {   // the analyser follows the host's sample rate while the window is open
+            GlowProcessor p; bool on = true; double rate = 48000.0;
+            EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [&rate] { return rate; },
+                           [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &on });
+            panel.setSize (1100, 440); panel.refresh(); bool good = std::abs (panel.analyserRate() - 48000.0) < 1.0;
+            for (double r : { 96000.0, 44100.0, 88200.0 }) { rate = r; panel.refresh(); good = good && std::abs (panel.analyserRate() - r) < 1.0; }
+            check (good, "the analyser follows a sample-rate change with the window open");
+        }
+        {
+            GlowProcessor p; auto* at = p.apvts.getParameter ("wetEqDynAttack2");
+            check (at->getText (at->convertTo0to1 (0.1f), 20) == "0.70 ms" && at->getText (at->convertTo0to1 (5.0f), 20) == "5.0 ms"
+                   && std::abs (at->getNormalisableRange().start - 0.1f) < 1e-6f, "band Attack shows the time it runs at (range unchanged)");
         }
     }
 
