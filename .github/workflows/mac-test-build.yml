@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel   # (Apple Silicon runners were out of capacity on Dec 23 2026; the build is universal either way)
     timeout-minutes: 60
     env:
       VERSION: 0.1.33.${{ github.run_number }}   # sits between the current release and the next one
