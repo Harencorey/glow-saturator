@@ -44,7 +44,9 @@ private:
     };
 
     void toggleParam (const juce::String& id);
+public:
     void togglePanel (const juce::String& prefix, ModuleIcon::Kind);
+private:
     void closePanel();
 
     // small painted buttons
@@ -93,6 +95,7 @@ private:
     juce::TextButton slope6 { "6" }, slope12 { "12" }, slope24 { "24" }, slope36 { "36" };   // HPF slope, dB/oct
     // drive type selector (bottom strip, under Drive)
     static constexpr int kNumTypes = 4;
+    ToggleParam magMemory;   // IRON / TAPE only
     juce::TextButton typeBtn[kNumTypes] { juce::TextButton ("TUBE"), juce::TextButton ("IRON"), juce::TextButton ("TAPE"),
                                           juce::TextButton ("DIODE") };
     std::unique_ptr<juce::ParameterAttachment> typeAttach;
@@ -115,7 +118,7 @@ private:
     };
     PathMods dryMods, wetMods;
     void setupPath (PathMods&, const juce::String& prefix);
-    int drawerH() const { return panel != nullptr && panelKind == ModuleIcon::Kind::eq ? 372 : 300; }   // EQ: room for a big curve
+    int drawerH() const { return panel != nullptr && panelKind == ModuleIcon::Kind::eq ? 440 : 300; }   // EQ: room for a big curve
     // input / output meters (bottom strip)
     StereoMeter inMeter { "IN" }, outMeter { "OUT", true };
     // bottom strip

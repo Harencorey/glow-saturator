@@ -1,0 +1,80 @@
+name: Private Mac test build
+run-name: Private Mac test build 0.1.33.${{ github.run_number }}
+
+# Builds and validates the installer exactly like build-mac.yml, but publishes nothing: the result
+# goes into a DRAFT release, which only people with write access to this repo can see or download.
+# (Deliberately no upload-artifact step: this repo is public, so anyone signed in could download those.)
+# It never touches the "latest" release, the v0.1.N releases or any tag.
+on:
+  push:
+    branches: [flavour-circuits]
+    paths: ['plugin/**', 'packaging/**', '.github/workflows/mac-test-build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # draft release only
+
+concurrency:
+  group: mac-test-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel   # (Apple Silicon runners were out of capacity on Dec 23 2026; the build is universal either way)
+    timeout-minutes: 60
+    env:
+      VERSION: 0.1.33.${{ github.run_number }}   # sits between the current release and the next one
+      ART: plugin/build-mac/Glow_artefacts/Release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (downloads JUCE 8.0.15)
+        working-directory: plugin
+        run: cmake -B build-mac -DCMAKE_BUILD_TYPE=Release -DGLOW_VERSION=${{ env.VERSION }}
+
+      - name: Build
+        working-directory: plugin
+        run: cmake --build build-mac --config Release --target Glow_AU Glow_VST3 Glow_Standalone -j "$(sysctl -n hw.ncpu)"
+
+      - name: Check binaries are universal
+        run: |
+          for f in "$ART/AU/Glow.component" "$ART/VST3/Glow.vst3"; do
+            lipo "$f/Contents/MacOS/Glow" -verify_arch arm64 x86_64
+          done
+
+      - name: Ad-hoc sign
+        run: |
+          codesign --force --deep --sign - "$ART/AU/Glow.component"
+          codesign --force --deep --sign - "$ART/VST3/Glow.vst3"
+          codesign --force --deep --sign - "$ART/Standalone/Glow.app"
+
+      - name: Build installer
+        run: bash packaging/make_pkg.sh "$ART" "$VERSION" out
+
+      - name: Test the installer (install exactly as a user would)
+        run: |
+          rm -rf ~/Library/Audio/Plug-Ins/Components/Glow.component ~/Library/Audio/Plug-Ins/VST3/Glow.vst3
+          sudo installer -pkg out/Glow-Installer.pkg -target /
+          ls -la /Library/Audio/Plug-Ins/Components/Glow.component /Library/Audio/Plug-Ins/VST3/Glow.vst3
+
+      - name: Validate installed AU with Apple auval
+        run: |
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Glw1 Nrka | tee auval.log
+          grep -q "AU VALIDATION SUCCEEDED" auval.log
+
+      - name: Validate installed VST3 + AU with pluginval
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process /Library/Audio/Plug-Ins/VST3/Glow.vst3
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process /Library/Audio/Plug-Ins/Components/Glow.component
+
+      - name: Put it in a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "test-${VERSION}" out/Glow-Installer.pkg --draft --prerelease --latest=false \
+            --target "$GITHUB_SHA" --title "Glow ${VERSION} (private test build)" \
+            --notes "Private test build from ${GITHUB_SHA::7}. Do not publish. Replaces any installed Glow; reinstall v0.1.33 to go back."

@@ -58,12 +58,18 @@ public:
     // meters (message thread)
     float takeInPeak (int c) { return dsp.takeInPeak (c); }
     float takeOutPeak (int c) { return dsp.takeOutPeak (c); }
+    void setEqMutes (int path, int mask) { dsp.setEqMutes (path, mask); }
     void setEqSolo (int path, int band) { dsp.setEqSolo (path, band); }
     void nudgeAutoGain() { dsp.requestAutoRematch(); }
     float dryGainReductionDb() const { return dsp.dryGainReductionDb(); }
     float wetGainReductionDb() const { return dsp.wetGainReductionDb(); }
     float dryMakeupDb() const { return dsp.dryMakeupDb(); }
     float wetMakeupDb() const { return dsp.wetMakeupDb(); }
+    // analyser + dynamic EQ readouts
+    ChannelStrip& strip (bool wet) { return dsp.strip (wet); }
+    SpectrumTap& sidechainTap() { return dsp.tapSc; }
+    bool hasSidechain() const { return dsp.hasSidechain(); }
+    bool showAnalyser = true;   // message thread; remembered while the plug-in is loaded
     float autoGainDb() const { return dsp.getAutoGainDb(); }
     float takeDrivenness() { return dsp.takeDrivenness(); }
     float modulatedDrive() const { return dsp.getModulatedDrive(); }
@@ -76,7 +82,7 @@ private:
     int abSel = 0;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 4096 };
     void feedBypassDelay (juce::AudioBuffer<float>&, bool writeOutput);
-    std::atomic<float>* pDrive = nullptr, * pDriveType = nullptr;
+    std::atomic<float>* pDrive = nullptr, * pDriveType = nullptr, * pMagMemory = nullptr, * pIronLows = nullptr;
     std::atomic<float>* pEven = nullptr;
     std::atomic<float>* pOdd = nullptr;
     std::atomic<float>* pDensity = nullptr;
@@ -90,11 +96,14 @@ private:
     struct StripParams
     {
         std::atomic<float>* eqOn = nullptr;
-        std::atomic<float>* f[4] {}, * g[4] {}, * q[4] {}, * bandOn[4] {};
+        std::atomic<float>* f[EqSettings::kBands] {}, * g[EqSettings::kBands] {}, * q[EqSettings::kBands] {}, * bandOn[EqSettings::kBands] {};
+        std::atomic<float>* dR[EqSettings::kBands] {}, * dT[EqSettings::kBands] {}, * dA[EqSettings::kBands] {}, * dRel[EqSettings::kBands] {}, * dX[EqSettings::kBands] {}, * dS[EqSettings::kBands] {}, * dN[EqSettings::kBands] {}, * type[EqSettings::kBands] {};
+        std::atomic<float>* compExt = nullptr;
         std::atomic<float>* lowShelf = nullptr, * highShelf = nullptr;
         std::atomic<float>* compOn = nullptr, * in = nullptr, * atk = nullptr, * rel = nullptr;
         std::atomic<float>* ratio = nullptr, * out = nullptr, * colour = nullptr, * hpf = nullptr, * mix = nullptr;
         std::atomic<float>* compFirst = nullptr, * compAuto = nullptr;
+        std::atomic<float>* eqVoice = nullptr, * compVoice = nullptr, * compEmph = nullptr;
         void bind (juce::AudioProcessorValueTreeState&, const juce::String& prefix);
         void read (ChannelStrip::Settings&) const;
     };

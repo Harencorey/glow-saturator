@@ -1,6 +1,8 @@
 // Drives the real GlowProcessor (as a host would) to check timing: an impulse must come out
 // at the reported latency both when processing and when bypassed, including across a toggle.
 #include "PluginProcessor.h"
+#include "ModulePanels.h"
+#include "ParamsV0133.h"
 
 static int impulsePosition (const juce::AudioBuffer<float>& b, int ch)
 {
@@ -54,6 +56,113 @@ int main()
         std::printf ("          L/R identical through processor: max |L-R| = %g  %s\n", diff, diff <= 0.0f ? "OK" : "MISMATCH");
         ok &= diff <= 0.0f;
         p.releaseResources();
+    }
+    {   // external sidechain: a kick on the sidechain ducks a steady tone; with nothing routed, nothing happens
+        auto run = [] (bool connect, bool kick, int block)
+        {
+            GlowProcessor p;
+            if (connect) p.enableAllBuses();
+            p.setRateAndBufferSizeDetails (48000.0, block);
+            p.prepareToPlay (48000.0, block);
+            auto set = [&p] (const char* id, float v) { auto* rp = p.apvts.getParameter (id); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); };
+            set ("autoGain", 0); set ("wetCompOn", 1); set ("wetCompExt", 1); set ("wetCompInput", 6);
+            juce::AudioBuffer<float> b (p.getTotalNumInputChannels(), block); juce::MidiBuffer m; double ph = 0.0; float last = 0.0f;
+            for (int k = 0; k < 48000 / block; ++k)
+            {
+                for (int i = 0; i < block; ++i, ph += 200.0 / 48000.0)
+                {
+                    const float v = 0.1f * (float) std::sin (juce::MathConstants<double>::twoPi * ph);
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                    if (connect) for (int c = 2; c < 4; ++c) b.setSample (c, i, kick ? 8.0f * v : 0.0f);
+                }
+                p.processBlock (b, m); last = b.getRMSLevel (0, 0, block);
+            }
+            return juce::Decibels::gainToDecibels (last);
+        };
+        const float off = run (false, false, 480), idle = run (true, false, 480), hit = run (true, true, 480);
+        const bool good = std::abs (off - idle) < 0.01f && hit < idle - 6.0f;
+        std::printf ("sidechain: unrouted %.2f dB, silent key %.2f dB, loud key %.2f dB  %s\n", off, idle, hit, good ? "OK" : "FAIL");
+        ok &= good;
+    }
+    {   // band types: the picker, the older Shelf switches, and delete putting everything back
+        GlowProcessor p;
+        bool keepOn = false;
+        EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [] { return 48000.0; },
+                       [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &keepOn });
+        panel.setSize (1100, 440);
+        EqCurve c (p.apvts, "wet"); c.clean = true;
+        auto shelfSwitch = [&p] (const char* id) { return p.apvts.getRawParameterValue (id)->load() > 0.5f; };
+        bool good = c.read().typeOf (0) == BandType::lowShelf && c.read().typeOf (3) == BandType::highShelf;   // as always
+        for (int b = 0; b < EqSettings::kBands; ++b)
+            for (int t = BandType::count - 1; t >= 0; --t) { panel.select (b); panel.setType (b, t); panel.refresh(); good = good && c.read().typeOf (b) == t; }
+        good = good && ! shelfSwitch ("wetEqLowShelf") && ! shelfSwitch ("wetEqHighShelf");
+        panel.setType (0, BandType::lowShelf); good = good && shelfSwitch ("wetEqLowShelf") && c.read().type[0] == 0;
+        panel.setType (5, BandType::notch); c.removeBand (5); c.removeBand (0);
+        good = good && c.read().typeOf (5) == BandType::bell && ! EqCurve::working (c.read(), 5) && c.read().typeOf (0) == BandType::lowShelf;
+        std::printf ("EQ band types: all 11 on all 8 bands, old shelf switches in step  %s\n", good ? "OK" : "FAIL");
+        ok &= good;
+    }
+    {   // the EQ window: adding, selecting and removing points
+        GlowProcessor p;
+        EqCurve c (p.apvts, "wet");
+        c.clean = true; c.setSize (1000, 400);
+        int picked = -99; c.onSelect = [&picked] (int b) { picked = b; };
+        auto count = [&c] { const auto e = c.read(); int n = 0; for (int b = 0; b < EqSettings::kBands; ++b) n += EqCurve::working (e, b); return n; };
+        bool good = count() == 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const juce::Point<float> pos (80.0f + 110.0f * (float) i, 120.0f);
+            c.addBand (pos);
+            good = good && count() == i + 1 && c.pointOf (picked).getDistanceFrom (pos) < 1.5f;   // lands where it was clicked
+            for (int k = 0; k < 40; ++k) c.refresh();   // (now the dB scale may zoom)
+        }
+        picked = -99; c.addBand ({ 500.0f, 300.0f });
+        good = good && picked == -99 && count() == 8;   // full: nothing happens
+        for (int b = 0; b < 8; ++b) c.removeBand (b);
+        good = good && count() == 0 && picked == -1;
+        {   // a real double-click (two presses) on empty graph, then on a resting hint dot: both add a point there
+            auto dbl = [&c] (juce::Point<float> pos)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                for (int clicks = 1; clicks <= 2; ++clicks)
+                {
+                    const juce::MouseEvent ev (juce::Desktop::getInstance().getMainMouseSource(), pos, juce::ModifierKeys::leftButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                               &c, &c, now, pos, now, clicks, false);
+                    c.mouseDown (ev);
+                    if (clicks == 2) c.mouseDoubleClick (ev);
+                    c.mouseUp (ev);
+                }
+            };
+            dbl ({ 610.0f, 330.0f });
+            good = good && count() == 1 && c.pointOf (picked).getDistanceFrom ({ 610.0f, 330.0f }) < 1.5f;
+            const auto hint = c.pointOf (3);
+            dbl (hint);
+            const auto e = c.read();
+            good = good && e.bandOn[3];   // (it used to switch the resting band off instead)
+        }
+        std::printf ("EQ window: 8 points added where clicked, a 9th ignored, all removed  %s\n", good ? "OK" : "FAIL");
+        ok &= good;
+    }
+    {   // every EQ design the knobs (and dynamics on top) can reach is stable, and close to the analog curve
+        int bad = 0, total = 0; double err = 0.0;
+        for (double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+            for (auto kind : { Coherent::Kind::peak, Coherent::Kind::lowShelf, Coherent::Kind::highShelf })
+                for (double f = 20.0; f <= 20000.0; f *= 1.06)
+                    for (double gain : { -36.0, -24.0, -18.0, -12.0, -9.0, -6.0, -3.0, -0.5, 0.0, 0.5, 3.0, 6.0, 9.0, 12.0, 18.0, 24.0, 36.0 })
+                        for (double q : { 0.05, 0.1, 0.3, 0.7, 1.0, 2.0, 5.0, 10.0, 30.0 })
+                        {
+                            const auto c = Coherent::designMatched (kind, f, gain, q, rate);
+                            const bool stable = std::isfinite (c.b0 + c.b1 + c.b2 + c.a1 + c.a2) && std::abs (c.a2) < 1.0 && std::abs (c.a1) < 1.0 + c.a2;
+                            ++total; bad += ! stable;
+                            if (q == 0.7 && std::abs (gain) <= 12.0)   // (magDb counts a filter twice) shelves: the far end lands on the knob's gain
+                            {
+                                if (kind == Coherent::Kind::highShelf) err = std::max (err, std::abs (Coherent::magDb (c, 0.001, rate)));
+                                if (kind == Coherent::Kind::lowShelf)  err = std::max (err, std::abs (0.5 * Coherent::magDb (c, 0.001, rate) - gain));
+                            }
+                        }
+        const bool good = bad == 0 && err < 0.05;
+        std::printf ("matched EQ designs: %d of %d unstable, shelf floor error %.3f dB  %s\n", bad, total, err, good ? "OK" : "FAIL");
+        ok &= good;
     }
     // ---- presets ----
     {
@@ -228,12 +337,114 @@ int main()
                 for (auto* e : drop) x.removeChildElement (e, true);
             });
             check (std::lround (tOld->apvts.getRawParameterValue ("driveType")->load()) == 0, "old session (no drive type) loads as TUBE");
+            {   // circuit voices: new instances get the new circuits, anything older loads as the original ones
+                auto raw = [] (GlowProcessor& pr, const char* id) { return (int) std::lround (pr.apvts.getRawParameterValue (id)->load()); };
+                check (raw (fresh, "wetCompVoice") == 1 && raw (fresh, "dryEqVoice") == 1 && raw (fresh, "magMemory") == 1, "new instance: new circuits on");
+                auto t = oldSession ([&] (juce::XmlElement& x)
+                {
+                    juce::Array<juce::XmlElement*> drop;
+                    for (auto* e : x.getChildWithTagNameIterator ("PARAM"))
+                        if (e->getStringAttribute ("id").endsWith ("Voice") || e->getStringAttribute ("id") == "magMemory") drop.add (e);
+                    for (auto* e : drop) x.removeChildElement (e, true);
+                });
+                check (raw (*t, "wetCompVoice") == 0 && raw (*t, "dryCompVoice") == 0 && raw (*t, "wetEqVoice") == 0 && raw (*t, "dryEqVoice") == 0
+                       && raw (*t, "magMemory") == 0, "old session: every circuit loads as CLASSIC");
+            }
             auto* dtp = fresh.apvts.getParameter ("driveType");
             check (dtp->getText (dtp->convertTo0to1 (3.0f), 20) == "Diode" && dtp->getText (dtp->convertTo0to1 (1.0f), 20) == "Iron"
                    && std::lround (dtp->convertFrom0to1 (1.0f)) == 3, "drive types: Tube / Iron / Tape / Diode");
             auto* op = fresh.apvts.getParameter ("output");
             check (std::abs (op->getValue() - 0.5f) < 1e-6f && std::abs (op->convertFrom0to1 (1.0f) - 24.0f) < 1e-4f,
                    "Output: -24..+24 dB, 0 dB at the middle (knob straight up)");
+        }
+    }
+
+    // ---- compatibility with v0.1.33, and what the window leaves behind ----
+    {
+        auto check = [&ok] (bool c, const char* what) { std::printf ("  %-62s %s\n", what, c ? "OK" : "FAIL"); ok &= c; };
+        std::printf ("compatibility and window:\n");
+        {
+            GlowProcessor p; int old = 0, wrong = 0;
+            for (auto* prm : p.getParameters())
+            {
+                const auto id = dynamic_cast<juce::RangedAudioParameter*> (prm)->getParameterID();
+                const bool was = std::any_of (std::begin (kParamsV0133), std::end (kParamsV0133), [&id] (const char* o) { return id == o; });
+                old += was; wrong += was ? prm->getVersionHint() != 1 : prm->getVersionHint() < 2;
+            }
+            check (old == (int) std::size (kParamsV0133) && wrong == 0, "AU automation: v0.1.33's 84 parameters on hint 1, all others after");
+        }
+        auto raw = [] (GlowProcessor& pr, const char* id) { return pr.apvts.getRawParameterValue (id)->load(); };
+        auto set = [] (GlowProcessor& pr, const char* id, float v) { auto* rp = pr.apvts.getParameter (id); rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 (v)); rp->endChangeGesture(); };
+        auto reload = [] (const juce::XmlElement& x) { auto t = std::make_unique<GlowProcessor>(); juce::MemoryBlock mb; juce::AudioProcessor::copyXmlToBinary (x, mb); t->setStateInformation (mb.getData(), (int) mb.getSize()); return t; };
+        auto without = [] (GlowProcessor& pr, std::function<bool (const juce::String&)> drop)
+        {
+            auto x = pr.apvts.copyState().createXml(); juce::Array<juce::XmlElement*> gone;
+            for (auto* e : x->getChildWithTagNameIterator ("PARAM")) if (drop (e->getStringAttribute ("id"))) gone.add (e);
+            for (auto* e : gone) x->removeChildElement (e, true);
+            return x;
+        };
+        auto newer = [] (const juce::String& id) { return std::none_of (std::begin (kParamsV0133), std::end (kParamsV0133), [&id] (const char* o) { return id == o; }); };
+        {   // IRON + Keep Lows
+            GlowProcessor p; set (p, "driveType", 1); set (p, "odd", 90);
+            check (raw (p, "ironLowsMatch") > 0.5f, "Iron + Keep Lows: a new instance has the right level");
+            auto s33 = reload (*without (p, newer)), test4 = reload (*without (p, [] (const juce::String& id) { return id == "ironLowsMatch"; }));
+            check (raw (*s33, "ironLowsMatch") < 0.5f, "  a v0.1.33 session keeps the level it was mixed with");
+            check (raw (*test4, "ironLowsMatch") > 0.5f, "  a 0.1.33.4 test-build session keeps the right level it had");
+            auto again = reload (*s33->apvts.copyState().createXml());
+            check (raw (*again, "ironLowsMatch") < 0.5f, "  and still does after saving it here");
+            // A/B and undo carry it like any other setting
+            s33->switchAB (1); set (*s33, "ironLowsMatch", 1); s33->switchAB (0); const bool a = raw (*s33, "ironLowsMatch") < 0.5f; s33->switchAB (1);
+            check (a && raw (*s33, "ironLowsMatch") > 0.5f, "  A/B: each side keeps its own");
+            s33->undoManager.clearUndoHistory(); s33->undoManager.beginNewTransaction(); set (*s33, "ironLowsMatch", 0); s33->apvts.copyState(); s33->undoManager.undo();
+            check (raw (*s33, "ironLowsMatch") > 0.5f, "  undo brings it back");
+            const juce::String name = "ProcTest Old Preset"; const auto file = PresetManager::userFolder().getChildFile (name + PresetManager::kExt);
+            p.presets.save (name);
+            auto x = juce::XmlDocument::parse (file); juce::Array<juce::XmlElement*> gone;
+            for (auto* e : x->getChildWithTagNameIterator ("PARAM")) if (newer (e->getStringAttribute ("id"))) gone.add (e);
+            for (auto* e : gone) x->removeChildElement (e, true);
+            x->writeTo (file); p.presets.load ("Default"); const bool def = raw (p, "ironLowsMatch") > 0.5f; p.presets.load (name);
+            check (def && raw (p, "ironLowsMatch") < 0.5f && raw (p, "odd") > 89.0f && raw (p, "wetEqVoice") < 0.5f, "  a v0.1.33 user preset does too");
+            p.presets.remove (name);
+        }
+        {   // closing the whole window lets go of every solo and mute (heard, not just read back)
+            auto level = [] (GlowProcessor& p)
+            {
+                juce::AudioBuffer<float> b (2, 512); juce::MidiBuffer m; juce::Random r (5); double sum = 0;
+                for (int k = 0; k < 40; ++k)
+                {
+                    for (int i = 0; i < 512; ++i) for (int c = 0; c < 2; ++c) b.setSample (c, i, 0.1f * (r.nextFloat() - 0.5f));
+                    p.processBlock (b, m); if (k >= 20) sum += b.getRMSLevel (0, 0, 512);
+                }
+                return juce::Decibels::gainToDecibels ((float) sum / 20.0f);
+            };
+            bool good = true, heard = true;
+            for (int what = 0; what < 4; ++what)
+            {
+                GlowProcessor p; set (p, "autoGain", 0); p.setPlayConfigDetails (2, 2, 48000.0, 512); p.prepareToPlay (48000.0, 512);
+                const float before = level (p);
+                std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+                if (what == 0) p.setEqSolo (2, 0);                       // S
+                if (what == 1) p.setEqMutes (2, 8);                      // M
+                if (what == 2) p.setEqSolo (3, 1);                       // Shift-drag on the pre EQ, mouse still down
+                if (what == 3) { p.setEqSolo (1, 2); p.setEqMutes (1, 3); }
+                heard = heard && std::abs (level (p) - before) > 1.0f;
+                ed.reset(); level (p);
+                good = good && std::abs (level (p) - before) < 0.05f;
+            }
+            check (heard && good, "closing the window ends every solo and mute, Shift-drag too");
+        }
+        {   // the analyser follows the host's sample rate while the window is open
+            GlowProcessor p; bool on = true; double rate = 48000.0;
+            EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [&rate] { return rate; },
+                           [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &on });
+            panel.setSize (1100, 440); panel.refresh(); bool good = std::abs (panel.analyserRate() - 48000.0) < 1.0;
+            for (double r : { 96000.0, 44100.0, 88200.0 }) { rate = r; panel.refresh(); good = good && std::abs (panel.analyserRate() - r) < 1.0; }
+            check (good, "the analyser follows a sample-rate change with the window open");
+        }
+        {
+            GlowProcessor p; auto* at = p.apvts.getParameter ("wetEqDynAttack2");
+            check (at->getText (at->convertTo0to1 (0.1f), 20) == "0.70 ms" && at->getText (at->convertTo0to1 (5.0f), 20) == "5.0 ms"
+                   && std::abs (at->getNormalisableRange().start - 0.1f) < 1e-6f, "band Attack shows the time it runs at (range unchanged)");
         }
     }
 

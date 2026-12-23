@@ -63,6 +63,15 @@ public:
                                { "wetEqOn", 1 }, { "wetEqFreq4", 6000 }, { "wetEqGain4", -8 },
                                { "wetCompOn", 1 }, { "wetCompInput", 12 }, { "wetCompRatio", 7 }, { "wetCompColour", 2 },
                                { "wetCompMix", 60 }, { "wetCompAuto", 1 } } },
+            // needs the kick routed to Glow's sidechain input: band 1 ducks the bass's low end around
+            // 60 Hz while the compressor pulls the whole level down a little, both keyed by the kick
+            { "Kick Ducks Bass (Sidechain)", { { "drive", 20 }, { "wetEqOn", 1 }, { "wetEqLowShelf", 0 }, { "wetEqFreq1", 60 }, { "wetEqQ1", 0.9f },
+                                               { "wetEqDynRange1", -9 }, { "wetEqDynThresh1", -30 }, { "wetEqDynAttack1", 2 }, { "wetEqDynRelease1", 110 },
+                                               { "wetEqDynExt1", 1 }, { "wetCompOn", 1 }, { "wetCompExt", 1 }, { "wetCompInput", -6 }, { "wetCompRatio", 1 },
+                                               { "wetCompAttack", 2 }, { "wetCompRelease", 110 } } },
+            // spectral bands: only what rings gets cut, the rest of the band is left alone
+            { "Smooth Harshness (Spectral)", { { "drive", 20 }, { "wetEqOn", 1 }, { "wetEqFreq3", 3500 }, { "wetEqQ3", 0.6f }, { "wetEqDynRange3", -8 },
+                                               { "wetEqDynSpectral3", 1 }, { "wetEqDynSens3", 55 }, { "wetEqDynAttack3", 5 }, { "wetEqDynRelease3", 80 } } },
             // the other drive types (driveType: 1 Iron, 2 Tape, 3 Diode)
             { "Iron Console Bus", { { "driveType", 1 }, { "drive", 40 }, { "density", 50 }, { "autoGain", 1 } } },
             { "Tape Glue", { { "driveType", 2 }, { "drive", 45 }, { "density", 45 }, { "autoGain", 1 } } },

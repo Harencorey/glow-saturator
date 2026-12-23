@@ -392,6 +392,10 @@ GlowEditor::GlowEditor (GlowProcessor& p)
         for (int i = 0; i < kNumTypes; ++i)
             typeBtn[i].onClick = [this, i] { typeAttach->setValueAsCompleteGesture ((float) i); };
     }
+    magMemory.setup (body, s, "magMemory", "MEMORY");
+    magMemory.button.setTooltip ("MEMORY (Iron and Tape): magnetic hysteresis. The core holds on to part of what it saturated, so loud passages "
+                                 "thicken and lean into the next cycle. Off = Glow's original Iron and Tape.");
+    showType (proc.apvts.getRawParameterValue ("driveType") != nullptr ? (int) std::lround (proc.apvts.getRawParameterValue ("driveType")->load()) : 0);
     preEqLink.setup (body, s, "preEqLink", "MIRROR");
     preEqLink.button.getProperties().set ("lamp", true);
     preEqLink.button.setTooltip ("MIRROR: the exact opposite of this EQ runs after the tubes (dashed curve). You change what "
@@ -488,6 +492,11 @@ GlowEditor::~GlowEditor()
     PopupMenu::dismissAllActiveMenus();   // the size menu, if it's open
     stopTimer();
     panel.reset();
+    // solo and mute are for listening through this window only: closing it lets go of them all,
+    // a Shift-drag that never saw its mouse-up included
+    preCurve.onSolo = nullptr;
+    proc.setEqMutes (0, 0);
+    proc.setEqSolo (0, -1);
     setLookAndFeel (nullptr);
 }
 
@@ -532,17 +541,24 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
 
     const String name = prefix == "dry" ? "DRY" : "WET";
     if (kind == ModuleIcon::Kind::eq)
-        panel = std::make_unique<EqPanel> (proc.apvts, prefix, name);
+        panel = std::make_unique<EqPanel> (proc.apvts, prefix, name, EqPanel::Live {
+                     &proc.strip (prefix == "wet").tapPre, &proc.strip (prefix == "wet").tapPost, &proc.sidechainTap(),
+                     [this] { return proc.getSampleRate(); },
+                     [this, prefix] (int b) { return proc.strip (prefix == "wet").dynGainDb (b); },
+                     [this, prefix] (int k) { return proc.strip (prefix == "wet").spectralCutDb (k); },
+                     [this] { return proc.hasSidechain(); }, &proc.showAnalyser });
     else
         panel = std::make_unique<CompPanel> (proc.apvts, prefix, name, [this, prefix]
                      { return prefix == "dry" ? proc.dryGainReductionDb() : proc.wetGainReductionDb(); },
-                     [this, prefix] { return prefix == "dry" ? proc.dryMakeupDb() : proc.wetMakeupDb(); });
+                     [this, prefix] { return prefix == "dry" ? proc.dryMakeupDb() : proc.wetMakeupDb(); },
+                     [this] { return proc.hasSidechain(); });
     panelPrefix = prefix;
     panelKind = kind;
     if (kind == ModuleIcon::Kind::eq)
     {
         const int path = prefix == "dry" ? 1 : 2;
         panel->setSoloHandler ([this, path] (int band) { proc.setEqSolo (path, band); });
+        panel->setMuteHandler ([this, path] (int mask) { proc.setEqMutes (path, mask); });
     }
     panel->onClose = [this] { MessageManager::callAsync ([sp = Component::SafePointer<GlowEditor> (this)]
                                                          { if (sp != nullptr) sp->closePanel(); }); };
@@ -554,6 +570,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
 
 void GlowEditor::closePanel()
 {
+    proc.setEqMutes (0, 0);
     proc.setEqSolo (0, -1);   // never leave a band soloed
     if (panel != nullptr)
     {
@@ -612,6 +629,7 @@ void GlowEditor::showType (int t)
         "DENSITY (Diode): the diodes. Low = germanium (soft knee, gentle). High = silicon (hard knee, more bite)." };
     for (int i = 0; i < kNumTypes; ++i) typeBtn[i].setTooltip (what[i]);
     density.tip (dens[t]);
+    magMemory.button.setVisible (t == DriveTypes::iron || t == DriveTypes::tape);
     body.repaint();
 }
 
@@ -1049,6 +1067,7 @@ void GlowEditor::applyLayout()
         const int tw = 64, tg = 4, groupW = kNumTypes * tw + (kNumTypes - 1) * tg, tx0 = centreCard.getCentreX() - groupW / 2;
         for (int i = 0; i < kNumTypes; ++i)
             typeBtn[i].setBounds (tx0 + i * (tw + tg), cy - 14, tw, 28);
+        magMemory.button.setBounds (tx0 + kNumTypes * (tw + tg) + 8, cy - 14, 76, 28);
         const int mx = leftCard.getX() + 30, mw = jmin (470, tx0 - 52 - 24 - mx);
         inMeter.setBounds (mx, cy - 24, mw, 12);
         outMeter.setBounds (mx, cy - 4, mw, 25);

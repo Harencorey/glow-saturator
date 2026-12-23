@@ -77,6 +77,31 @@ Older sessions and presets load with the same sound: their Dry/Wet balance becom
 
 At the default settings (Even, Odd and Density at 50 %, HPF off, pre-sat EQ off, Mix 100 %, EQs and comps off) the output is bit-identical to v0.1.5, the BB Tubes-matched version.
 
+## Circuit voices
+
+Sessions and presets saved before these existed load as CLASSIC / Memory off and null sample-for-sample against the previous build (`measure/test_voices.py <old GlowRender>`). New instances start on OPEN, STRESS and Memory on.
+
+| Voice | What it does |
+|---|---|
+| **EQ: OPEN** | Same EQ with analog-matched filters: no squeezing near Nyquist. A 12 kHz +8 dB bell at 48 kHz is within 0.6 dB of the analog curve (CLASSIC: 3.1 dB off). |
+| **EQ: PUNCH** | Proportional Q (American console style): skirts stay put, the tip gets narrower with gain. Q reads true at 6 dB. |
+| **EQ: PASSIVE** | Broad passive program-EQ curves. Boosting the low shelf also scoops above it (band 1 Q = how much). |
+| **Comp: STRESS** | A knee per ratio (about 30 dB wide at 2:1), 10:1 as an optical type with a long tail after sustained compression, log release on NUKE, a 6 dB/oct detector high-pass, DIST 2 / DIST 3 as mixes of 2nd and 3rd. Built from published specs; values marked "est." in the source are waiting for measurements (`measure/distressor_kit`). |
+| **MEMORY** (Iron, Tape) | Magnetic hysteresis: what saturation takes off leaks back into the core a moment later. Unity and zero phase on quiet signal, so the phase lock holds. |
+
+## Dynamic EQ, sidechain, analyser
+
+- **Sidechain input:** a second (stereo or mono) input bus. Any dynamic band and either compressor can listen to it.
+- **Up to 8 bands per path:** double-click an empty spot to add one (or click a dim number in the bar). Delete with DEL or a right-click on the point.
+- **Band types (every band):** Bell, Low / High Shelf, Tilt, Low Cut and High Cut (12 or 24 dB/oct), Notch, Band Pass, All Pass. All but the all-pass are phase-locked to the other path (measured within 0.4 degrees); an all-pass turns the phase of its own path, that's its job. Changing type fades over. Tests: `measure/test_types.py`.
+- **S and M (per band):** solo = hear only the part of the spectrum the band works on, mute = hear everything else. For listening only: not saved, and off when the window closes. ON takes the band's EQ in or out.
+- **The EQ window** is one big graph over a fixed control bar; nothing moves when you pick another band, controls that don't apply just dim. The dB scale runs to +/-12 and zooms out to +/-20 or +/-36 when a band goes past it.
+- **DYN (per band):** RANGE is how far the band moves (down = duck, up = expand, 0 = static), THRESHOLD is measured on just that band's part of the spectrum, plus ATTACK / RELEASE and SIDECHAIN. Phase-locked like everything else.
+- **SPEC (per band):** instead of moving the whole band, finds the frequencies inside it that stick out from their surroundings (rings, whistles, harshness) and moves only those. RANGE below 0 cuts them, above 0 lifts them; SENS is how little it takes (it goes by what sticks out, not by level), and the band's frequency, Q and shape set where it may work. It can listen to the sidechain too. Zero latency: a bank of 120 narrow detectors and moving bells (`Source/Spectral.h`). Those bells are minimum-phase, the one exception to the phase lock below: worst case measured at 50/50 Mix is 0.4 dB lost in the sum (18 dB range). Tests: `measure/test_spectral.py`.
+- **Comp SIDECHAIN:** the detector listens to the sidechain. INPUT then sets the key's level only, and Auto Makeup stands aside so the ducking isn't undone.
+- **Factory preset "Kick Ducks Bass (Sidechain)":** route the kick to Glow's sidechain; the lows around 60 Hz duck by up to 9 dB and the comp pulls down the whole bass a little.
+- **ANALYSER:** filled = after, thin line = before, green = sidechain. Tests: `measure/test_dynamics.py`.
+
 ## Dry/Wet phase lock
 
 Whatever either path is doing, Dry and Wet arrive at the Mix in phase. Every user filter (HPF, the pre-sat EQ,

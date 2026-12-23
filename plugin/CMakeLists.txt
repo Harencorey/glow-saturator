@@ -71,4 +71,22 @@ if(GLOW_BUILD_TOOLS)
         JucePlugin_Name="Glow" JucePlugin_VersionString="test" JUCE_STANDALONE_APPLICATION=1)
     target_link_libraries(GlowProcTest PRIVATE juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+    # The whole plug-in offline, session files included: compares versions (see measure/test_compat.py)
+    juce_add_console_app(GlowSession PRODUCT_NAME "GlowSession")
+    target_sources(GlowSession PRIVATE tools/SessionTool.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_include_directories(GlowSession PRIVATE Source)
+    target_compile_definitions(GlowSession PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+        JucePlugin_Name="Glow" JucePlugin_VersionString="test" JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(GlowSession PRIVATE juce::juce_audio_utils juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+    # UI snapshots to PNG (needs a display, or xvfb-run)
+    juce_add_console_app(GlowShot PRODUCT_NAME "GlowShot")
+    target_sources(GlowShot PRIVATE tools/UiShot.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_include_directories(GlowShot PRIVATE Source)
+    target_compile_definitions(GlowShot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+        JucePlugin_Name="Glow" JucePlugin_VersionString="test" JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(GlowShot PRIVATE juce::juce_audio_utils juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 endif()

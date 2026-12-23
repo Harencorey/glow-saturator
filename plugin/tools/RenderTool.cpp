@@ -11,6 +11,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "GlowDSP.h"
 
+static int mutePath = 2, muteMask = 0;   // EQ band mutes
+
 int main (int argc, char** argv)
 {
     if (argc < 3)
@@ -23,6 +25,7 @@ int main (int argc, char** argv)
 
     GlowDSP::Params p;
     int block = 512, solo = 0, bsPath = 0, bsBand = -1;
+    juce::String scPath;
     bool explicitMix = false, rematch = false;   // rematch=1: as if the knob was turned in the UI (fast Auto Gain re-match)
     float legacyDryDb = -60.0f, legacyWetDb = 0.0f;   // old dryLevel / wetLevel keys
     // settings before the first at= apply from the start; each at=<seconds> starts a new
@@ -32,6 +35,7 @@ int main (int argc, char** argv)
     {
         const juce::String arg (argv[a]);
         if (arg.startsWith ("at=")) points.push_back ({ arg.substring (3).getDoubleValue(), {} });
+        else if (arg.startsWith ("sc=")) scPath = arg.substring (3);   // sidechain WAV (same rate)
         else points.back().second.push_back (arg);
     }
     auto apply = [&p, &block, &solo, &bsPath, &bsBand, &explicitMix, &legacyDryDb, &legacyWetDb, &rematch] (const juce::String& arg) -> bool
@@ -45,21 +49,33 @@ int main (int argc, char** argv)
         else if (key == "hpf")     p.hpfHz = v;
         else if (key == "hpf24")   p.hpfSlope = v > 0.5f ? 2 : 1;   // legacy key
         else if (key == "type")    p.type = (int) v;                // 0 tube, 1 iron, 2 tape, 3 diode
+        else if (key == "mem")     p.magMemory = v > 0.5f;           // IRON / TAPE magnetic memory
         else if (key == "slope")   p.hpfSlope = (int) v;            // 0 = 6, 1 = 12, 2 = 24, 3 = 36 dB/oct
         else if (key == "keep")    p.keepLows = v > 0.5f;
+        else if (key == "ironMatch") p.ironLowsMatch = v > 0.5f;   // 0 = IRON + Keep Lows as up to v0.1.33
         else if (key == "dryLevel") legacyDryDb = v;   // old keys: the Dry/Wet balance -> Mix (+ Output)
         else if (key == "wetLevel") legacyWetDb = v;
         else if (key.startsWith ("dry") || key.startsWith ("wet"))   // each path's EQ / comp
         {
             auto& st = key.startsWith ("dry") ? p.dry : p.wet;
             const auto k = key.substring (3);
-            const int b = k.getLastCharacter() - '1';
+            const int b = k.getLastCharacter() - '1', nb = EqSettings::kBands;
+            const auto k2 = k.dropLastCharacters (1);
+            if (k2 == "DR" && b >= 0 && b < nb)      { st.eq.dynRange[b] = v; return true; }    // dynamic EQ: range, threshold, attack, release, ext key
+            if (k2 == "DT" && b >= 0 && b < nb)      { st.eq.dynThresh[b] = v; return true; }
+            if (k2 == "DA" && b >= 0 && b < nb)      { st.eq.dynAttack[b] = v; return true; }
+            if (k2 == "DL" && b >= 0 && b < nb)      { st.eq.dynRelease[b] = v; return true; }
+            if (k2 == "DX" && b >= 0 && b < nb)      { st.eq.dynExt[b] = v > 0.5f; return true; }
+            if (k2 == "DS" && b >= 0 && b < nb)      { st.eq.dynSpectral[b] = v > 0.5f; return true; }   // spectral on, sensitivity
+            if (k2 == "DN" && b >= 0 && b < nb)      { st.eq.dynSens[b] = v; return true; }
+            if (k2 == "T" && b >= 0 && b < nb)       { st.eq.type[b] = (int) v; return true; }   // BandType
+            if (k == "Ext")                          { st.comp.extKey = v > 0.5f; return true; }
             if      (k == "Level")  st.levelDb = v;
             else if (k == "Eq")     st.eq.on = v > 0.5f;
-            else if (k.length() == 2 && k[0] == 'F' && b >= 0 && b < 4) st.eq.freq[b] = v;
-            else if (k.length() == 2 && k[0] == 'G' && b >= 0 && b < 4) st.eq.gain[b] = v;
-            else if (k.length() == 2 && k[0] == 'Q' && b >= 0 && b < 4) st.eq.q[b] = v;
-            else if (k.length() == 2 && k[0] == 'B' && b >= 0 && b < 4) st.eq.bandOn[b] = v > 0.5f;   // band in/out
+            else if (k.length() == 2 && k[0] == 'F' && b >= 0 && b < nb) st.eq.freq[b] = v;
+            else if (k.length() == 2 && k[0] == 'G' && b >= 0 && b < nb) st.eq.gain[b] = v;
+            else if (k.length() == 2 && k[0] == 'Q' && b >= 0 && b < nb) st.eq.q[b] = v;
+            else if (k.length() == 2 && k[0] == 'B' && b >= 0 && b < nb) st.eq.bandOn[b] = v > 0.5f;   // band in/out
             else if (k == "LS")     st.eq.lowShelf = v > 0.5f;
             else if (k == "HS")     st.eq.highShelf = v > 0.5f;
             else if (k == "Comp")   st.comp.on = v > 0.5f;
@@ -72,6 +88,9 @@ int main (int argc, char** argv)
             else if (k == "Hpf")    st.comp.detectorHpf = v > 0.5f;
             else if (k == "Mix")    st.comp.mix = v;
             else if (k == "Auto")   st.comp.autoMakeup = v > 0.5f;
+            else if (k == "EqV")    st.eq.voice = (int) v;       // 0 classic, 1 open, 2 punch, 3 passive
+            else if (k == "CompV")  st.comp.voice = (int) v;     // 0 classic, 1 stress
+            else if (k == "Emph")   st.comp.detectorEmph = v > 0.5f;
             else if (k == "Order")  st.compFirst = v > 0.5f;   // 1 = Comp -> EQ
             else return false;
         }
@@ -95,6 +114,8 @@ int main (int argc, char** argv)
         else if (key == "rematch") rematch = v > 0.5f;
         else if (key == "block")   block = juce::jmax (1, (int) v);
         else if (key == "solo")    solo = (int) v;   // 1 = wet path only, 2 = dry path only (both still run)
+        else if (key == "muPath")  mutePath = (int) v;  // EQ band mutes: path 1 dry, 2 wet, and which bands (bit mask)
+        else if (key == "muMask")  muteMask = (int) v;
         else if (key == "bsPath")  bsPath = (int) v; // EQ band solo: path 1 dry, 2 wet, 3 pre ...
         else if (key == "bsBand")  bsBand = (int) v; // ... band 0..3 (-1 = off)
         else return false;
@@ -131,11 +152,21 @@ int main (int argc, char** argv)
     dsp.setParams (withMix (p));
     dsp.testSolo = solo;
     dsp.setEqSolo (bsPath, bsBand);
+    if (muteMask > 0) dsp.setEqMutes (mutePath, muteMask);
     const int lat = dsp.getLatencySamples();
 
     juce::AudioBuffer<float> buf (nch, len + lat + block);
     buf.clear();
     reader->read (&buf, 0, len, 0, true, true);
+
+    juce::AudioBuffer<float> scb;
+    if (scPath.isNotEmpty())
+    {
+        std::unique_ptr<juce::AudioFormatReader> sr (fm.createReaderFor (juce::File::getCurrentWorkingDirectory().getChildFile (scPath)));
+        if (! sr) { std::printf ("cannot read the sidechain file\n"); return 1; }
+        scb.setSize ((int) sr->numChannels, buf.getNumSamples()); scb.clear();
+        sr->read (&scb, 0, juce::jmin ((int) sr->lengthInSamples, scb.getNumSamples()), 0, true, true);
+    }
 
     const double t0 = juce::Time::getMillisecondCounterHiRes();
     size_t nextPoint = 1;
@@ -146,13 +177,15 @@ int main (int argc, char** argv)
         {
             for (auto& arg : points[nextPoint].second) apply (arg);
             dsp.setParams (withMix (p));
+            dsp.setEqSolo (bsPath, bsBand);
             if (rematch) { dsp.requestAutoRematch(); rematch = false; }
             ++nextPoint;
         }
         const int n = juce::jmin (block, buf.getNumSamples() - start);
         juce::dsp::AudioBlock<float> b (buf);
         auto sub = b.getSubBlock ((size_t) start, (size_t) n);
-        dsp.process (sub);
+        if (scPath.isNotEmpty()) { const auto k = juce::dsp::AudioBlock<float> (scb).getSubBlock ((size_t) start, (size_t) n); dsp.process (sub, &k); }
+        else dsp.process (sub);
         if (const float d = dsp.takeDrivenness(); d > 0.0f) { drivenSum += d; drivenMax = juce::jmax (drivenMax, d); ++drivenN; }
     }
     if (drivenN > 0)

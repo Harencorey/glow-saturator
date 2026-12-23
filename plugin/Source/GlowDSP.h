@@ -71,6 +71,7 @@ public:
     struct Params
     {
         int type = DriveTypes::tube;   // TUBE / IRON / TAPE / DIODE
+        bool magMemory = false; // IRON / TAPE: magnetic memory (hysteresis)
         float drive = 25.0f;    // 0..100     macro: more of both even and odd
         float even = 50.0f;     // 0..100     50 = as measured, 0 = no even harmonics, 100 = 3x
         float odd = 50.0f;      // 0..100     50 = as measured, -/+12 dB of clipping depth at 0/100
@@ -78,6 +79,7 @@ public:
         float hpfHz = kHpfOffHz; // Off, or 20..1000 Hz   pre-saturation high-pass
         int hpfSlope = 2;       // HPF slope: 0 = 6, 1 = 12, 2 = 24, 3 = 36 dB/oct
         bool keepLows = false;  // what the HPF removes skips the tubes and is added back clean
+        bool ironLowsMatch = true;   // IRON + Keep Lows: the lows come back at the right level whatever Odd is (false = as up to v0.1.33)
         float outputDb = 0.0f;  // -24..+12 dB
         bool autoGain = false;  // match output loudness to input (before the Output trim)
         float envAmount = 0.0f; // -100..+100 %: envelope follower moves Drive with the input's dynamics
@@ -120,6 +122,9 @@ public:
         dryOversampler->initProcessing ((size_t) maxBlock);
         jassert (std::abs (dryOversampler->getLatencyInSamples() - oversampler->getLatencyInSamples()) < 1.0e-6f);
         dryBuf.setSize (channels, maxBlock, false, true, true);
+        scBuf.setSize (2, maxBlock, false, true, true);
+        scRing.setSize (2, (int) std::ceil (oversampler->getLatencyInSamples()) + maxBlock + 8, false, true, true);
+        scRing.clear(); scPos = 0;
         // each path's EQ + comp (the comps run oversampled; both strips always run, so the
         // latency never changes and Dry and Wet stay aligned)
         dryStrip.prepare (sr, channels, maxBlock);
@@ -200,6 +205,7 @@ public:
         oddPowAvg = refPowAvg = 0.0f;
         curType = oldType = juce::jlimit (0, (int) DriveTypes::count - 1, params.type);
         typeFade = 0.0f;
+        memSnap = lowsSnap = true;
         for (auto* k : { &kIn, &kOut }) for (auto& c : *k) { c[0].reset(); c[1].reset(); }
         inShort = outShort = inBlock = inLong = outLong = 0.0f;
         autoGainDb = autoApplied = 0.0f;
@@ -223,12 +229,11 @@ public:
         smOdd.setTargetValue (p.odd);
         smOut.setTargetValue (juce::Decibels::decibelsToGain (p.outputDb));
         smIn.setTargetValue (juce::Decibels::decibelsToGain (p.inputDb));
-        const float m = juce::jlimit (0.0f, 1.0f, p.mix * 0.01f);
-        smMixW.setTargetValue (m);
-        smMixD.setTargetValue (1.0f - m);
+        // (the Mix gains get their targets in processChunk: soloing an EQ band can borrow them)
     }
 
-    void process (juce::dsp::AudioBlock<float>& block)
+    // sc: the external sidechain, same length as block (nullptr = nothing connected)
+    void process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sc = nullptr)
     {
         // The envelope follower moves Drive; run in short chunks while it's active so the
         // movement is smooth whatever the host's buffer size.
@@ -236,22 +241,45 @@ public:
         // the same moments whatever buffer size the host uses (realtime and bounces match).
         const int total = (int) block.getNumSamples();
         const bool chunked = std::abs (params.envAmount) > 0.01f || std::abs (envOffset) > 0.01f;
-        if (! chunked) { processChunk (block); sampleCount += total; return; }
+        if (! chunked) { processChunk (block, sc); sampleCount += total; return; }
         for (int start = 0; start < total;)
         {
             const int len = juce::jmin (total - start, kEnvChunk - (int) (sampleCount % kEnvChunk));
             auto sub = block.getSubBlock ((size_t) start, (size_t) len);
-            processChunk (sub);
+            if (sc != nullptr) { const auto scSub = sc->getSubBlock ((size_t) start, (size_t) len); processChunk (sub, &scSub); }
+            else processChunk (sub, nullptr);
             start += len;
             sampleCount += len;
         }
     }
 
-    void processChunk (juce::dsp::AudioBlock<float>& block)
+    void processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* scIn)
     {
         const int n = (int) block.getNumSamples();
         const int nch = juce::jmin ((int) block.getNumChannels(), channels);
         if (n == 0) return;
+        // the sidechain, delayed by the tube stage's oversampling so it meets the audio in time at the strips
+        juce::dsp::AudioBlock<float> scBlock = juce::dsp::AudioBlock<float> (scBuf).getSubBlock (0, (size_t) n);
+        if (scIn != nullptr)
+        {
+            const int len = scRing.getNumSamples(), d = (int) std::round (oversampler->getLatencyInSamples());
+            for (int c = 0; c < 2; ++c)
+            {
+                const auto* x = scIn->getChannelPointer ((size_t) juce::jmin (c, (int) scIn->getNumChannels() - 1));
+                auto* ring = scRing.getWritePointer (c);
+                auto* y = scBlock.getChannelPointer ((size_t) c);
+                for (int i = 0; i < n; ++i)
+                {
+                    const int w = (scPos + i) % len;
+                    ring[w] = x[i];
+                    y[i] = ring[(w - d + len) % len];
+                }
+            }
+            scPos = (scPos + n) % len;
+            tapSc.push (scBlock);
+        }
+        const auto* sc = scIn != nullptr ? &scBlock : nullptr;
+        scPresent.store (sc != nullptr);
         measureLoudness (block, nch, n, true);   // input loudness, before anything touches it
         if (firstBlock) smIn.setCurrentAndTargetValue (smIn.getTargetValue());
         if (smIn.isSmoothing() || std::abs (smIn.getTargetValue() - 1.0f) > 1.0e-6f)
@@ -267,6 +295,12 @@ public:
         storePeaks (block, nch, n, inPeak);      // input meter: what hits Glow after the Input trim
         followEnvelope (block, nch, n);          // envelope follower -> envOffset (Drive units)
 
+        // Soloing an EQ band plays its path in full wherever the Mix is, then hands the Mix back
+        const int bandSoloPath = eqSoloPath.load();   // 1 = Dry EQ, 2 = Wet EQ, 3 = pre EQ (wet path)
+        const float userWet = juce::jlimit (0.0f, 1.0f, params.mix * 0.01f), userDry = 1.0f - userWet;
+        smMixW.setTargetValue (bandSoloPath == 0 ? userWet : bandSoloPath == 1 ? 0.0f : 1.0f);
+        smMixD.setTargetValue (bandSoloPath == 0 ? userDry : bandSoloPath == 1 ? 1.0f : 0.0f);
+
         if (firstBlock)
         {
             // start exactly at the current settings instead of ramping in from defaults
@@ -280,8 +314,9 @@ public:
         }
         for (auto* st : { &params.dry, &params.wet }) { st->mute = st->solo = false; st->audible = true; st->levelDb = 0.0f; }
         // the Mix: a path it has fully faded out is switched off (no CPU, no phase-locking)
-        if (smMixD.getTargetValue() <= 1.0e-6f && ! smMixD.isSmoothing()) params.dry.levelDb = ChannelStrip::kOffDb;
-        if (smMixW.getTargetValue() <= 1.0e-6f && ! smMixW.isSmoothing()) params.wet.levelDb = ChannelStrip::kOffDb;
+        // (not one that only a solo has faded out: it has to be there, settled, when the solo ends)
+        if (userDry <= 1.0e-6f && smMixD.getTargetValue() <= 1.0e-6f && ! smMixD.isSmoothing()) params.dry.levelDb = ChannelStrip::kOffDb;
+        if (userWet <= 1.0e-6f && smMixW.getTargetValue() <= 1.0e-6f && ! smMixW.isSmoothing()) params.wet.levelDb = ChannelStrip::kOffDb;
 
         // This block's filter plans. Both paths read the same plans, so every filter and its
         // all-pass twin move (and switch in/out) in lockstep.
@@ -304,7 +339,6 @@ public:
         const bool keepWanted = params.keepLows && hpfBusy;
         const bool needKeep = keepWanted || keepMix > 0.0f;
         // EQ band solo (Shift on an EQ point): only the path that EQ is on is heard
-        const int bandSoloPath = eqSoloPath.load();
         if (bandSoloPath == 1) params.wet.audible = false;
         if (bandSoloPath == 2 || bandSoloPath == 3) params.dry.audible = false;
         // expanded pre-saturation EQ, and (Link) its mirror image after the tubes
@@ -318,8 +352,6 @@ public:
             postEqF.plan (mirror, true, n, false);   // linked pair: ordinary filters, exact inverse
         }
         const bool dryActive = dryHeard;
-        wetStrip.planEq (params.wet, wetHeard, n, dryHeard);
-        dryStrip.planEq (params.dry, dryActive, n, wetHeard);
 
         // dry path: copy of the input through the same oversampling filters + phase-match all-passes
         // (also run while Keep lows needs that clean, time-aligned copy)
@@ -486,6 +518,12 @@ public:
         double powOdd = 0.0, powRef = 0.0;   // block energy: actual vs nominal-Odd output stage
         float sumDist = 0.0f, sumOut = 0.0f; // for the glow meter: distortion vs clean-signal energy
         if (postComp && ! smPost.isSmoothing() && typeFade <= 0.0f) postComp = false;
+        {   // magnetic memory on/off glides over ~30 ms
+            const float want = params.magMemory ? 1.0f : 0.0f;
+            memNow = memSnap ? want : want + (memNow - want) * std::exp (-(float) n / (0.03f * (float) sr));
+            memSnap = false;
+            if (std::abs (memNow - want) < 1.0e-3f) memNow = want;
+        }
         const bool otherTypes = curType != DriveTypes::tube || typeFade > 0.0f || postComp;
         // the output gain over this block (for the switch compensation)
         const float pStart = smPost.getCurrentValue();
@@ -581,6 +619,16 @@ public:
             const float step = (float) (1.0 / (0.02 * sr)) * (target > keepMix ? 1.0f : -1.0f);
             const float k0 = keepMix;
             float kEnd = k0;
+            // IRON's Odd pushes only the core and never reaches its clean gain (see DriveTypes::process),
+            // so it has to come back out here. Otherwise the lows return up to 12 dB too quiet or too loud.
+            // Up to v0.1.33 it didn't; ironLowsMatch off keeps that for the sessions made with it.
+            const float want = params.ironLowsMatch ? 1.0f : 0.0f;
+            lowsMatch = lowsSnap ? want : want + (lowsMatch - want) * std::exp (-(float) n / (0.03f * (float) sr));
+            if (std::abs (lowsMatch - want) < 1.0e-3f) lowsMatch = want;
+            const float clean1 = lowsMatch >= 1.0f ? oddInv : lowsMatch <= 0.0f ? 1.0f : 1.0f + lowsMatch * (oddInv - 1.0f);
+            const float clean0 = lowsSnap ? clean1 : ironClean;
+            ironClean = clean1;
+            lowsSnap = false;
             for (int c = 0; c < nch; ++c)
             {
                 auto* y = block.getChannelPointer ((size_t) c);
@@ -590,11 +638,13 @@ public:
                 {
                     km = target > km ? juce::jmin (target, km + step) : juce::jmax (target, km + step);
                     const float t = (float) (i + 1) / (float) n;
-                    float gw = (g0 + (g1 - g0) * t) * (p0 + (p1 - p0) * t);
+                    const float iron = clean0 + (clean1 - clean0) * t;
+                    const float cleanCur = curType == DriveTypes::iron ? iron : 1.0f, cleanOld = oldType == DriveTypes::iron ? iron : 1.0f;
+                    float gw = (g0 + (g1 - g0) * t) * cleanCur * (p0 + (p1 - p0) * t);
                     if (postComp)   // after a type switch: blend the two cores' clean gains like the cores
                     {
                         const float fd = fadeStart + (typeFade - fadeStart) * t;
-                        gw = fd * oldG * oldP + (1.0f - fd) * (g0 + (g1 - g0) * t) * pTarget;
+                        gw = fd * oldG * cleanOld * oldP + (1.0f - fd) * (g0 + (g1 - g0) * t) * cleanCur * pTarget;
                     }
                     y[i] += km * gw * l[i];
                 }
@@ -602,11 +652,14 @@ public:
             }
             keepMix = kEnd;
         }
+        else lowsSnap = true;
 
         // each path's EQ + comp, then the Mix (a dry path the Mix has faded out costs nothing)
         auto wetBlock = block.getSubsetChannelBlock (0, (size_t) nch);
-        wetStrip.process (wetBlock, params.wet, dryStrip);
-        dryStrip.process (dry, params.dry, wetStrip);
+        wetStrip.planEq (params.wet, wetHeard, wetBlock, sc, dryHeard);
+        dryStrip.planEq (params.dry, dryActive, dry, sc, wetHeard);
+        wetStrip.process (wetBlock, params.wet, dryStrip, sc);
+        dryStrip.process (dry, params.dry, wetStrip, sc);
         // Mix: linear crossfade (the paths are phase-locked copies, so equal-power would bump the middle)
         {
             const bool moving = smMixW.isSmoothing();
@@ -656,6 +709,7 @@ public:
         smOut.skip (n);
         autoMeter.store (params.autoGain ? autoApplied : 0.0f);
         applyBandSolo (block, nch, n);
+        applyBandMutes (block, nch, n);
         storePeaks (block, nch, n, outPeak);     // output meter
         if ((sampleCount + n) % kEnvChunk == 0) updateEnvOffset();
     }
@@ -725,7 +779,8 @@ private:
     {
         using namespace DriveTypes;
         const double fsOs = sr * (double) oversampler->getOversamplingFactor();
-        const auto set = settingsFor (density, fsOs);
+        auto set = settingsFor (density, fsOs);
+        set.memory = memNow;
         const float oddLin = 1.0f / oddInv;   // the Odd gain inside the drive gain
         const bool diodeUsed = curType == diode || (typeFade > 0.0f && oldType == diode);
         if (diodeUsed && diodeKnee.needs (diodeSharp (density))) diodeKnee.build (diodeSharp (density));
@@ -754,7 +809,7 @@ private:
                     return DriveTypes::process (t, s.ts, set, diodeKnee, v2, gain, oddLin, evenGain);
                 };
                 float y = run (curType, g);
-                const float lin = (curType == tube ? vT : v2) * g;   // a clean path's output
+                const float lin = (curType == tube ? vT : v2) * (curType == iron ? g * oddInv : g);   // a clean path's output
                 if (oddActive && (i & 3) == 0)
                 {
                     const float yRef = curType == tube ? stage (vT * g * oddInv, kneeOut, shape.asym, shape.k2, evenGain)
@@ -828,7 +883,9 @@ private:
         if (autoRematch.exchange (false)) fastAuto = 1.0f;
         fastAuto = juce::jmax (0.0f, fastAuto - (float) n / (float) sr);
         constexpr float kGate = 1.0e-7f;   // -70 dB: below this, hold
-        if (inShort > kGate && outShort > kGate)
+        // (a soloed EQ band is only for listening: Auto Gain keeps the match it had, so nothing jumps when it ends)
+        const bool soloing = eqSoloPath.load() > 0 || soloMix > 0.0f;
+        if (! soloing && inShort > kGate && outShort > kGate)
         {
             const float aLong = std::exp (-(float) n / ((fastAuto > 0.0f ? 0.3f : 3.0f) * (float) sr));
             if (inLong <= 0.0f || outLong <= 0.0f) { inLong = inShort; outLong = outShort; }   // first sound: start there
@@ -885,10 +942,56 @@ private:
     // EQ band solo: while you hold Shift on an EQ point, the output is band-passed to that
     // band's region (bell: band-pass at its exact frequency and Q; low shelf: low-pass; high shelf:
     // high-pass) so you hear exactly what it's working on. Fades in/out over 20 ms.
+    // which part of the spectrum a band works on: 1 = below its frequency, 2 = above it, 0 = around it
+    static int bandSide (const EqSettings& e, int b)
+    {
+        const int t = e.typeOf (b);
+        return t == BandType::lowShelf || t == BandType::lowCut12 || t == BandType::lowCut24 ? 1
+             : t == BandType::highShelf || t == BandType::highCut12 || t == BandType::highCut24 ? 2 : 0;
+    }
+    void applyBandMutes (juce::dsp::AudioBlock<float>& block, int nch, int n)
+    {
+        const int packed = eqMutes.load(), path = packed / 256, mask = packed & 255;
+        if (path > 0) mutePath = path;   // (stays known while the last one fades out)
+        const EqSettings& e = mutePath == 1 ? params.dry.eq : params.wet.eq;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            auto& mu = mutes[(size_t) b];
+            const bool want = (mask >> b & 1) != 0;
+            if (! want && mu.mix <= 0.0f) continue;
+            const double f = juce::jlimit (20.0, 0.45 * sr, (double) e.freq[b]), q = juce::jlimit (0.1, 10.0, (double) e.q[b]);
+            const int kind = bandSide (e, b);
+            Biquad proto;   // what's left without the band: below a high shelf, above a low one, around a bell
+            if (kind == 1)      proto.setHighPass (f, 0.70710678, sr);
+            else if (kind == 2) proto.setLowPass (f, 0.70710678, sr);
+            else                proto.setBandPass (f, q, sr);
+            for (auto& c : mu.f) for (auto& bq : c)
+            {
+                bq.b0 = proto.b0; bq.b1 = proto.b1; bq.b2 = proto.b2; bq.a1 = proto.a1; bq.a2 = proto.a2;
+                if (mu.mix <= 0.0f) bq.reset();
+            }
+            const float step = (float) (1.0 / (0.02 * sr)) * (want ? 1.0f : -1.0f);
+            const float m0 = mu.mix;
+            for (int c = 0; c < nch && c < 2; ++c)
+            {
+                auto* x = block.getChannelPointer ((size_t) c);
+                float m = m0;
+                for (int i = 0; i < n; ++i)
+                {
+                    m = juce::jlimit (0.0f, 1.0f, m + step);
+                    const double in = x[i];
+                    double v = in;
+                    for (auto& bq : mu.f[(size_t) c]) { const double y = bq.process (v); v = kind == 0 ? v - y : y; }   // twice: a clear hole
+                    x[i] = (float) (in + m * (v - in));
+                }
+                mu.mix = m;
+            }
+        }
+    }
     void applyBandSolo (juce::dsp::AudioBlock<float>& block, int nch, int n)
     {
         const int path = eqSoloPath.load(), band = eqSoloBand.load();
-        const bool want = path > 0 && band >= 0 && band < 4;
+        const bool want = path > 0 && band >= 0 && band < EqSettings::kBands;
         if (! want && soloMix <= 0.0f) return;
         if (want)
         {
@@ -896,8 +999,9 @@ private:
             const double f = juce::jlimit (20.0, 0.45 * sr, (double) e.freq[band]);
             const double q = juce::jlimit (0.1, 10.0, (double) e.q[band]);   // same range as the band's Q
             Biquad proto;
-            if (band == 0 && e.lowShelf)       proto.setLowPass (f, 0.70710678, sr);
-            else if (band == 3 && e.highShelf) proto.setHighPass (f, 0.70710678, sr);
+            const int side = bandSide (e, band);
+            if (side == 1)      proto.setLowPass (f, 0.70710678, sr);
+            else if (side == 2) proto.setHighPass (f, 0.70710678, sr);
             else                               proto.setBandPass (f, q, sr);
             for (auto& b : soloBp) { b.b0 = proto.b0; b.b1 = proto.b1; b.b2 = proto.b2; b.a1 = proto.a1; b.a2 = proto.a2; }
             if (soloMix <= 0.0f) for (auto& b : soloBp) b.reset();
@@ -920,6 +1024,9 @@ private:
 
 public:
     // UI: solo an EQ band (path 1 = Dry EQ, 2 = Wet EQ, 3 = pre EQ; band 0..3), or -1 = off
+    // EQ band mutes: takes those bands' parts of the spectrum out of the output, the opposite of solo.
+    // For listening only, like solo (not saved, and off when the window closes). bit b = band b.
+    void setEqMutes (int path, int mask) { eqMutes.store (path > 0 ? path * 256 + (mask & 255) : 0); }
     void setEqSolo (int path, int band) { eqSoloBand = band; eqSoloPath = band < 0 ? 0 : path; }
 private:
 
@@ -939,13 +1046,18 @@ private:
     std::vector<Channel> ch;
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
     std::unique_ptr<juce::dsp::Oversampling<float>> dryOversampler;
-    juce::AudioBuffer<float> dryBuf;
+    juce::AudioBuffer<float> dryBuf, scBuf, scRing;   // scRing: the sidechain's delay line
+    int scPos = 0;
+    std::atomic<bool> scPresent { false };
     ChannelStrip dryStrip, wetStrip;
 
 public:
     // meters for the UI (call from the message thread)
     float dryGainReductionDb() const { return dryStrip.getGainReductionDb(); }
     float wetGainReductionDb() const { return wetStrip.getGainReductionDb(); }
+    bool hasSidechain() const { return scPresent.load(); }
+    SpectrumTap tapSc;
+    ChannelStrip& strip (bool wet) { return wet ? wetStrip : dryStrip; }
     float dryMakeupDb() const { return dryStrip.getMakeupDb(); }
     float wetMakeupDb() const { return wetStrip.getMakeupDb(); }
     // input (after the Input trim) and output peaks, per channel, since the last call
@@ -964,6 +1076,10 @@ private:
     bool firstBlock = true;
     // drive type: the active core, and the one fading out after a switch
     int curType = DriveTypes::tube, oldType = DriveTypes::tube;
+    float memNow = 0.0f;             // magnetic memory amount (glides when switched)
+    bool memSnap = true;
+    float lowsMatch = 1.0f, ironClean = 1.0f;   // IRON + Keep Lows: how much of the level fix is in, and the gain it makes
+    bool lowsSnap = true;
     float typeFade = 0.0f;           // 1 -> 0: weight of the outgoing core
     float oldG = 1.0f, oldP = 1.0f;  // outgoing core's drive gain and output gain
     KneeTable diodeKnee;             // DIODE curve (rebuilt only when Density moves)
@@ -996,7 +1112,10 @@ private:
     float autoGainDb = 0.0f, autoApplied = 0.0f;
     std::atomic<float> autoMeter { 0.0f };
     std::atomic<float> drivenMeter { 0.0f };
-    std::atomic<int> eqSoloPath { 0 }, eqSoloBand { -1 };
+    std::atomic<int> eqSoloPath { 0 }, eqSoloBand { -1 }, eqMutes { 0 };
+    struct BandMute { std::array<std::array<Biquad, 2>, 2> f; float mix = 0.0f; };
+    std::array<BandMute, EqSettings::kBands> mutes;
+    int mutePath = 2;
     std::array<Biquad, 2> soloBp;
     float soloMix = 0.0f;
 public:

@@ -4,11 +4,14 @@
 GlowProcessor::GlowProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withInput ("Sidechain", juce::AudioChannelSet::stereo(), false)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, &undoManager, "GLOW", createLayout())
 {
     pDrive = apvts.getRawParameterValue ("drive");
     pDriveType = apvts.getRawParameterValue ("driveType");
+    pMagMemory = apvts.getRawParameterValue ("magMemory");
+    pIronLows = apvts.getRawParameterValue ("ironLowsMatch");
     pEven = apvts.getRawParameterValue ("even");
     pOdd = apvts.getRawParameterValue ("odd");
     pDensity = apvts.getRawParameterValue ("density");
@@ -33,12 +36,20 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
 {
     auto get = [&s, &p] (const juce::String& id) { auto* v = s.getRawParameterValue (p + id); jassert (v != nullptr); return v; };
     eqOn = get ("EqOn");
-    for (int b = 0; b < 4; ++b)
+    for (int b = 0; b < EqSettings::kBands; ++b)
     {
         f[b] = get ("EqFreq" + juce::String (b + 1));
         g[b] = get ("EqGain" + juce::String (b + 1));
         q[b] = get ("EqQ" + juce::String (b + 1));
         bandOn[b] = get ("EqBand" + juce::String (b + 1) + "On");
+        dR[b] = get ("EqDynRange" + juce::String (b + 1));
+        dT[b] = get ("EqDynThresh" + juce::String (b + 1));
+        dA[b] = get ("EqDynAttack" + juce::String (b + 1));
+        dRel[b] = get ("EqDynRelease" + juce::String (b + 1));
+        dX[b] = get ("EqDynExt" + juce::String (b + 1));
+        dS[b] = get ("EqDynSpectral" + juce::String (b + 1));
+        dN[b] = get ("EqDynSens" + juce::String (b + 1));
+        type[b] = get ("EqType" + juce::String (b + 1));
     }
     lowShelf = get ("EqLowShelf");
     highShelf = get ("EqHighShelf");
@@ -53,16 +64,26 @@ void GlowProcessor::StripParams::bind (juce::AudioProcessorValueTreeState& s, co
     mix = get ("CompMix");
     compAuto = get ("CompAuto");
     compFirst = get ("CompFirst");
+    eqVoice = get ("EqVoice");
+    compVoice = get ("CompVoice");
+    compEmph = get ("CompEmph");
+    compExt = get ("CompExt");
 }
 
 void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
 {
     st.levelDb = 0.0f;   // each path's level is the Mix's job
     st.eq.on = eqOn->load() > 0.5f;
-    for (int b = 0; b < 4; ++b)
+    for (int b = 0; b < EqSettings::kBands; ++b)
     {
         st.eq.freq[b] = f[b]->load(); st.eq.gain[b] = g[b]->load(); st.eq.q[b] = q[b]->load();
         st.eq.bandOn[b] = bandOn[b]->load() > 0.5f;
+        st.eq.dynRange[b] = dR[b]->load(); st.eq.dynThresh[b] = dT[b]->load();
+        st.eq.dynAttack[b] = dA[b]->load(); st.eq.dynRelease[b] = dRel[b]->load();
+        st.eq.dynExt[b] = dX[b]->load() > 0.5f;
+        st.eq.dynSpectral[b] = dS[b]->load() > 0.5f;
+        st.eq.dynSens[b] = dN[b]->load();
+        st.eq.type[b] = juce::jlimit (0, (int) BandType::count - 1, (int) std::lround (type[b]->load()));
     }
     st.eq.lowShelf = lowShelf->load() > 0.5f;
     st.eq.highShelf = highShelf->load() > 0.5f;
@@ -77,6 +98,10 @@ void GlowProcessor::StripParams::read (ChannelStrip::Settings& st) const
     st.comp.mix = mix->load();
     st.comp.autoMakeup = compAuto->load() > 0.5f;
     st.compFirst = compFirst->load() > 0.5f;
+    st.eq.voice = (int) std::lround (eqVoice->load());
+    st.comp.voice = (int) std::lround (compVoice->load());
+    st.comp.extKey = compExt->load() > 0.5f;
+    st.comp.detectorEmph = compEmph->load() > 0.5f;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout()
@@ -95,9 +120,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
     };
 
     auto addFloat = [] (AudioProcessorValueTreeState::ParameterLayout& l, const std::string& id, const String& name,
-                        NormalisableRange<float> range, float def, std::function<String (float, int)> text)
+                        NormalisableRange<float> range, float def, std::function<String (float, int)> text, int hint = 1)
     {
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, range, def,
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { id, hint }, name, range, def,
                    AudioParameterFloatAttributes().withStringFromValueFunction (std::move (text))));
     };
 
@@ -211,6 +236,61 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
         l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompAuto", 1 }, P + "Comp Auto Makeup", true));   // on for new instances
         addFloat (l, id ("CompMix").c_str(), (P + "Comp Mix").toRawUTF8(), { 0.0f, 100.0f, 0.1f }, 100.0f, pct);
     }
+    // ---- everything below is newer than v0.1.33 ----
+    // Audio Units list parameters by version hint first, then by a hash of the ID, whatever order they
+    // are added in here. Hosts store AU automation by that position, so a new parameter with an old hint
+    // lands in the middle and moves the others. Once a version is out its hints are frozen: parameters
+    // added after that release take the next number up.
+    constexpr int kNewHint = 2;
+    auto addNew = [&addFloat] (AudioProcessorValueTreeState::ParameterLayout& lay, const std::string& id, const String& name,
+                               NormalisableRange<float> range, float def, std::function<String (float, int)> text)
+    { addFloat (lay, id, name, std::move (range), def, std::move (text), kNewHint); };
+    // circuit voices. New instances start on the new circuits; anything saved before they existed loads as CLASSIC.
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "magMemory", kNewHint }, "Magnetic Memory", true));
+    // Up to v0.1.33, Keep Lows on IRON brought the lows back too loud or too quiet unless Odd was at 5.
+    // On = the right level; off = as it was, which is what sessions and presets from then load with.
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "ironLowsMatch", kNewHint }, "Iron Keep Lows Level Match", true));
+    for (const String p : { "dry", "wet" })
+    {
+        const String P = p == "dry" ? "Dry " : "Wet ";
+        StringArray ev, cv;
+        for (auto* n : EqVoice::names) ev.add (n);
+        for (auto* n : CompVoice::names) cv.add (n);
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "EqVoice", kNewHint }, P + "EQ Voice", ev, (int) EqVoice::open));
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "CompVoice", kNewHint }, P + "Comp Voice", cv, (int) CompVoice::stress));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompEmph", kNewHint }, P + "Comp Detector Emphasis", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "CompExt", kNewHint }, P + "Comp Sidechain", false));
+        auto id = [&p] (const String& s) { return (p + s).toStdString(); };
+        const EqSettings def;
+        for (int b = 0; b < EqSettings::kBands; ++b)
+        {
+            const String n (b + 1), B = P + "EQ " + n;
+            if (b >= 4)   // bands 5-8: added from the curve, so they start switched off
+            {
+                addNew (l, id ("EqFreq" + n), B + " Freq", freqRange (20.0f, 20000.0f, 1000.0f), def.freq[b], hz);
+                addNew (l, id ("EqGain" + n), B + " Gain", { -18.0f, 18.0f, 0.01f }, 0.0f, db);
+                NormalisableRange<float> qr (0.1f, 10.0f, 0.001f);
+                qr.setSkewForCentre (1.0f);
+                addNew (l, id ("EqQ" + n), B + " Q", qr, def.q[b], qText);
+                l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqBand" + n + "On", kNewHint }, B + " On", false));
+            }
+            NormalisableRange<float> da (0.1f, 100.0f, 0.01f), dr (5.0f, 2000.0f, 0.1f);
+            da.setSkewForCentre (5.0f); dr.setSkewForCentre (150.0f);
+            addNew (l, id ("EqDynRange" + n), B + " Dyn Range", { -18.0f, 18.0f, 0.01f }, 0.0f,
+                      [db] (float v, int k) { return std::abs (v) < 0.05f ? String ("Off") : db (v, k); });
+            addNew (l, id ("EqDynThresh" + n), B + " Dyn Threshold", { -60.0f, 0.0f, 0.01f }, def.dynThresh[b], db);
+            addNew (l, id ("EqDynAttack" + n), B + " Dyn Attack", da, def.dynAttack[b],
+                    [ms] (float v, int k) { return ms (jmax (DynTiming::kMinAttackMs, v), k); });   // shows the time it really runs at
+            addNew (l, id ("EqDynRelease" + n), B + " Dyn Release", dr, def.dynRelease[b], ms);
+            l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynExt" + n, kNewHint }, B + " Dyn Sidechain", false));
+            l.add (std::make_unique<AudioParameterBool> (ParameterID { p + "EqDynSpectral" + n, kNewHint }, B + " Spectral", false));
+            StringArray types;
+            for (auto* t : BandType::names) types.add (t);
+            if (b == 0 || b == 3) types.set (0, "Bell / Shelf switch");   // the older Low / High Shelf parameter decides
+            l.add (std::make_unique<AudioParameterChoice> (ParameterID { p + "EqType" + n, kNewHint }, B + " Type", types, 0));
+            addNew (l, id ("EqDynSens" + n), B + " Spectral Sensitivity", { 0.0f, 100.0f, 0.1f }, def.dynSens[b], pct);
+        }
+    }
     return l;
 }
 
@@ -219,6 +299,8 @@ bool GlowProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
     const auto& out = layouts.getMainOutputChannelSet();
     if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
         return false;
+    const auto sc = layouts.inputBuses.size() > 1 ? layouts.getChannelSet (true, 1) : juce::AudioChannelSet::disabled();
+    if (! sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo()) return false;
     return out == layouts.getMainInputChannelSet();
 }
 
@@ -268,6 +350,8 @@ void GlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
 
     GlowDSP::Params p;
     p.drive = pDrive->load();
+    p.magMemory = pMagMemory->load() > 0.5f;
+    p.ironLowsMatch = pIronLows->load() > 0.5f;
     p.type = juce::jlimit (0, 3, (int) std::lround (pDriveType->load()));
     p.even = pEven->load();
     p.odd = pOdd->load();
@@ -305,11 +389,20 @@ void GlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
 
     // Some hosts occasionally send blocks larger than announced; process in chunks
     // so the oversampler never exceeds the size it was prepared for.
-    juce::dsp::AudioBlock<float> block (buffer);
+    auto mainBuf = getBusBuffer (buffer, true, 0);
+    juce::dsp::AudioBlock<float> block (mainBuf);
+    auto* scBus = getBus (true, 1);
+    const bool sc = scBus != nullptr && scBus->isEnabled() && scBus->getNumberOfChannels() > 0;
+    auto scBufIn = sc ? getBusBuffer (buffer, true, 1) : juce::AudioBuffer<float>();
     for (size_t start = 0; start < block.getNumSamples(); start += (size_t) maxBlock)
     {
         auto sub = block.getSubBlock (start, juce::jmin ((size_t) maxBlock, block.getNumSamples() - start));
-        dsp.process (sub);
+        if (sc)
+        {
+            const auto k = juce::dsp::AudioBlock<float> (scBufIn).getSubBlock (start, sub.getNumSamples());
+            dsp.process (sub, &k);
+        }
+        else dsp.process (sub);
     }
 }
 
@@ -336,6 +429,11 @@ void GlowProcessor::setStateInformation (const void* data, int size)
                     if (c.hasType ("PARAM")) v[c.getProperty ("id").toString()] = (float) c.getProperty ("value");
                 const auto before = v;
                 upgradeLegacyValues (v);
+                // what the conversion used up has to leave the session too, or the next save would keep it
+                // and the next load would convert it all over again
+                for (int i = tree.getNumChildren(); --i >= 0;)
+                    if (tree.getChild (i).hasType ("PARAM") && v.find (tree.getChild (i).getProperty ("id").toString()) == v.end())
+                        tree.removeChild (i, nullptr);
                 for (auto* prm : getParameters())
                     if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm))
                         if (v.find (rp->getParameterID()) == v.end())
@@ -356,8 +454,11 @@ void GlowProcessor::setStateInformation (const void* data, int size)
 
 void GlowProcessor::upgradeLegacyValues (std::map<juce::String, float>& v)
 {
-    const bool hasFaders = v.count ("dryLevel") || v.count ("wetLevel");
     const bool hasMix = v.find ("mix") != v.end();
+    // v0.1.27 - v0.1.33 converted old sessions but left the old faders in the file. The 4-way slope came
+    // after the faders were gone, so a file with both (and a Mix) is one of those: already converted.
+    const bool converted = hasMix && v.count ("hpfSlopeSel") > 0;
+    const bool hasFaders = ! converted && (v.count ("dryLevel") || v.count ("wetLevel"));
     // drop what no longer exists (the faders/mute/solo are folded in below; a master EQ/comp
     // only existed in test builds). Sessions and presets saved by this version contain none of
     // these, so they pass through untouched.
@@ -374,6 +475,12 @@ void GlowProcessor::upgradeLegacyValues (std::map<juce::String, float>& v)
     // the auto switches are on for new instances; a session saved before one existed had it off
     for (auto id : { "autoGain", "dryCompAuto", "wetCompAuto" })
         if (v.find (id) == v.end()) v[id] = 0.0f;
+    // the circuits as they were before the voices existed
+    for (auto id : { "magMemory", "dryEqVoice", "wetEqVoice", "dryCompVoice", "wetCompVoice" })
+        if (v.find (id) == v.end()) v[id] = 0.0f;
+    // Keep Lows on IRON: the level fix arrived together with the band types, so test-build sessions that
+    // have those already sounded right; anything older keeps the level it was mixed with
+    if (v.find ("ironLowsMatch") == v.end()) v["ironLowsMatch"] = v.count ("dryEqType1") > 0 ? 1.0f : 0.0f;
     // the old 12/24 slope switch -> the 4-way slope (12 -> index 1, 24 -> index 2)
     if (auto it = v.find ("hpfSlope"); it != v.end())
     {
