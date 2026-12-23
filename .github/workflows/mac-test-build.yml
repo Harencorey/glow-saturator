@@ -1,4 +1,5 @@
 name: Private Mac test build
+run-name: Private Mac test build 0.1.33.${{ github.run_number }}
 
 # Builds and validates the installer exactly like build-mac.yml, but publishes nothing: the result
 # goes into a DRAFT release, which only people with write access to this repo can see or download.
