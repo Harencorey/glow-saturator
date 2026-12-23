@@ -52,6 +52,7 @@ int main (int argc, char** argv)
         else if (key == "mem")     p.magMemory = v > 0.5f;           // IRON / TAPE magnetic memory
         else if (key == "slope")   p.hpfSlope = (int) v;            // 0 = 6, 1 = 12, 2 = 24, 3 = 36 dB/oct
         else if (key == "keep")    p.keepLows = v > 0.5f;
+        else if (key == "ironMatch") p.ironLowsMatch = v > 0.5f;   // 0 = IRON + Keep Lows as up to v0.1.33
         else if (key == "dryLevel") legacyDryDb = v;   // old keys: the Dry/Wet balance -> Mix (+ Output)
         else if (key == "wetLevel") legacyWetDb = v;
         else if (key.startsWith ("dry") || key.startsWith ("wet"))   // each path's EQ / comp
@@ -176,6 +177,7 @@ int main (int argc, char** argv)
         {
             for (auto& arg : points[nextPoint].second) apply (arg);
             dsp.setParams (withMix (p));
+            dsp.setEqSolo (bsPath, bsBand);
             if (rematch) { dsp.requestAutoRematch(); rematch = false; }
             ++nextPoint;
         }
