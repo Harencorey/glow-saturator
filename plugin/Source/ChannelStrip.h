@@ -119,7 +119,11 @@ public:
     {
         sr = sampleRate;
         for (int b = 0; b < EqVoice::kStages; ++b) stages[(size_t) b].prepare (sr, maxBlock, kindFor (EqSettings(), b));
-        for (auto& d : dyn) { d.seg.assign ((size_t) (maxBlock / Coherent::Stage::kSeg + 2), 0.0f); }
+        for (auto& d : dyn)
+        {
+            d.seg.assign ((size_t) (maxBlock / Coherent::Stage::kSeg + 2), 0.0f);
+            d.f = -1.0;   // the detector filters were made for the old sample rate
+        }
         spectral.prepare (sr, maxBlock);
         reset();
     }
@@ -169,7 +173,7 @@ public:
                 const float over = juce::Decibels::gainToDecibels (d.env, -120.0f) - s.dynThresh[b], R = std::abs (range);
                 const float want = wanted && over > 0.0f ? std::copysign (R * (1.0f - std::exp (-over / juce::jmax (0.05f, R))), range) : 0.0f;
                 // Attack / Release act on the gain itself, so the times are what the knobs say
-                const float ms = std::abs (want) > std::abs (d.now) ? juce::jmax (0.7f, s.dynAttack[b]) : juce::jmax (5.0f, s.dynRelease[b]);
+                const float ms = std::abs (want) > std::abs (d.now) ? juce::jmax (DynTiming::kMinAttackMs, s.dynAttack[b]) : juce::jmax (5.0f, s.dynRelease[b]);
                 const float a = std::exp (-(float) (i - start) / (ms * 0.001f * (float) sr));
                 d.now = a * d.now + (1.0f - a) * want;
                 d.seg[(size_t) g] = d.now;
@@ -280,7 +284,7 @@ private:
             case BandType::lowShelf:  return K::lowShelf;
             case BandType::highShelf: return K::highShelf;
             case BandType::tilt:      return K::tilt;
-            case BandType::lowCut12:  return K::highPass12;
+            case BandType::lowCut12:  return K::lowCut12;
             case BandType::lowCut24:  return K::lowCut24;
             case BandType::highCut12: return K::highCut12;
             case BandType::highCut24: return K::highCut24;

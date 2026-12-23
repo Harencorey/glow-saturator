@@ -2,6 +2,10 @@
 #include <juce_dsp/juce_dsp.h>
 #include "Biquad.h"
 
+// The dynamic and spectral bands move in steps of 32 samples (0.67 ms at 48 kHz), so this is the fastest
+// attack they can honestly do. The parameter goes lower (its range is fixed); it reads and runs as this.
+namespace DynTiming { inline constexpr float kMinAttackMs = 0.7f; }
+
 // Per-band spectral suppressor: hunts for resonances inside a band's own region and cuts just
 // those, instead of moving the whole band.
 //
@@ -36,7 +40,6 @@ public:
         sr = sampleRate;
         usable = 0;
         while (usable < kNodes && nodeHz (usable) < 0.42 * sr) ++usable;
-        const float dt = (float) kSeg / (float) sr;
         for (int k = 0; k < kNodes; ++k)
         {
             const double f = juce::jmin (nodeHz (k), 0.42 * sr), w = 2.0 * juce::MathConstants<double>::pi * f / sr;
@@ -44,7 +47,8 @@ public:
             db0[k] = (float) b.b0; da1[k] = (float) b.a1; da2[k] = (float) b.a2;
             cosw[k] = std::cos (w); alpha[k] = std::sin (w) / (2.0 * kCutQ);
             const float tau = juce::jlimit (0.005f, 0.15f, 15.0f / (float) f);   // ~15 cycles, so lows read steady
-            smooth[k] = std::exp (-dt / tau);
+            // one coefficient for every length a piece can have: host buffers aren't always whole 32s
+            for (int len = 1; len <= kSeg; ++len) smooth[len][k] = std::exp (-((float) len / (float) sr) / tau);
         }
         // how far one bell reaches into its neighbours (share of its depth, in dB)
         for (int d = 0; d < kNodes; ++d)
@@ -62,7 +66,9 @@ public:
         for (auto& b : cut) std::fill (std::begin (b), std::end (b), 0.0f);
         for (auto& f : filters) for (auto& b : f) { b.setIdentity(); b.reset(); }
         std::fill (std::begin (lastGain), std::end (lastGain), 0.0f);
+        std::fill (std::begin (draining), std::end (draining), false);
         for (auto& m : meter) m.store (0.0f);
+        for (int b = 0; b < kBands; ++b) { held[b] = false; amount[b] = 1.0f; }
         live = false; numSegs = 0;
     }
 
@@ -128,9 +134,15 @@ public:
                 const auto& s = bands[(size_t) b];
                 const int src = s.ext ? 1 : 0;
                 const bool run = s.on && have[src];
+                if (! held[b]) amount[b] = 1.0f;   // starts from no cut at all, so there's nothing to fade in
                 if (! run && ! held[b]) continue;
+                // switched off (band, EQ, or another mode): out in 20 ms, however long the Release is
+                const float fade = (float) len / (0.02f * (float) sr);
+                amount[b] = juce::jlimit (0.0f, 1.0f, amount[b] + (s.on ? fade : -fade));
+                if (! s.on && amount[b] <= 0.0f) { std::fill (std::begin (cut[b]), std::end (cut[b]), 0.0f); held[b] = false; continue; }
+                const float in = amount[b] * amount[b] * (3.0f - 2.0f * amount[b]);   // eases out at both ends: the last step has to be tiny
                 const float thr = 14.0f - 0.12f * s.sens;   // 14 dB (only what screams) .. 2 dB (nearly everything)
-                const float aA = std::exp (-dtMs / juce::jmax (2.0f, s.attackMs)), aR = std::exp (-dtMs / juce::jmax (5.0f, s.releaseMs));
+                const float aA = std::exp (-dtMs / juce::jmax (DynTiming::kMinAttackMs, s.attackMs)), aR = std::exp (-dtMs / juce::jmax (5.0f, s.releaseMs));
                 held[b] = run;
                 for (int k = 0; k < usable; ++k)
                 {
@@ -142,7 +154,7 @@ public:
                     c = co * c + (1.0f - co) * t;
                     if (std::abs (c) < 0.005f && std::abs (t) <= 0.0f) c = 0.0f;
                     if (std::abs (c) > 0.0f) held[b] = true;
-                    if (std::abs (c) > std::abs (want[k])) want[k] = c;   // where bands overlap the stronger one wins, they don't stack
+                    if (const float now = c * in; std::abs (now) > std::abs (want[k])) want[k] = now;   // where bands overlap the stronger one wins, they don't stack
                 }
             }
             // neighbouring bells add up; scale each so the total lands on what was asked for
@@ -166,7 +178,7 @@ public:
             if (busy) for (int d = -kSpan; d <= kSpan; ++d) if (k + d >= 0 && k + d < kNodes) total += g[k + d] * reach[std::abs (d)];
             meter[(size_t) k].store (total);
         }
-        if (! any && ! busy) { for (float v : lastGain) if (std::abs (v) > 0.0f) return; reset(); }   // all let go: back to costing nothing
+        if (! any && ! busy) { for (int k = 0; k < kNodes; ++k) if (std::abs (lastGain[k]) > 0.0f || draining[k]) return; reset(); }   // all let go: back to costing nothing
     }
 
     void process (juce::dsp::AudioBlock<float>& block)
@@ -175,7 +187,7 @@ public:
         const int n = (int) block.getNumSamples(), ch = juce::jmin (2, (int) block.getNumChannels());
         for (int k = 0; k < usable; ++k)
         {
-            bool used = std::abs (lastGain[k]) > 0.0f;
+            bool used = std::abs (lastGain[k]) > 0.0f || draining[k];
             for (int s = 0; s < numSegs && ! used; ++s) used = std::abs (seg[(size_t) (s * kNodes + k)]) > 0.0f;
             if (! used) continue;
             for (int s = 0; s < numSegs; ++s)
@@ -199,11 +211,16 @@ public:
                     for (int i = i0; i < i1; ++i) x[i] = (float) f.process ((double) x[i]);
                 }
             }
-            // at 0 dB a bell is a plain wire and its memory drains in two samples, so dropping it is silent
-            if (std::abs (lastGain[k]) <= 0.0f) for (auto& f : filters[k]) f.reset();
+            // at 0 dB a bell is a plain wire, but what it still holds rings out at its own Q: drop it once that's gone
+            draining[k] = false;
+            if (std::abs (lastGain[k]) <= 0.0f)
+            {
+                for (int c = 0; c < ch; ++c) { const auto& f = filters[k][(size_t) c]; draining[k] = draining[k] || std::abs (f.z1) + std::abs (f.z2) > 1.0e-7; }
+                if (! draining[k]) for (auto& f : filters[k]) f.reset();
+            }
         }
     }
-    void resetFilters() { for (auto& f : filters) for (auto& b : f) b.reset(); }
+    void resetFilters() { for (auto& f : filters) for (auto& b : f) b.reset(); std::fill (std::begin (draining), std::end (draining), false); }
 
     float nodeCutDb (int k) const { return meter[(size_t) k].load(); }   // UI thread
 
@@ -240,9 +257,10 @@ private:
                     }
                 }
             }
+            const float* sm = o.smooth[len];
             for (int k = a; k <= zz; ++k)
             {
-                pw[k] = o.smooth[k] * pw[k] + (1.0f - o.smooth[k]) * acc[k] / (float) len;
+                pw[k] = sm[k] * pw[k] + (1.0f - sm[k]) * acc[k] / (float) len;
                 db[k] = 10.0f * std::log10 (pw[k] + 1.0e-12f);
             }
         }
@@ -250,8 +268,9 @@ private:
 
     double sr = 48000.0;
     int usable = kNodes, numSegs = 0;
-    bool live = false, held[kBands] {};
-    float db0[kNodes] {}, da1[kNodes] {}, da2[kNodes] {}, smooth[kNodes] {}, reach[kNodes] {}, lastGain[kNodes] {};
+    bool live = false, held[kBands] {}, draining[kNodes] {};
+    float amount[kBands] { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };   // 1 = in, 0 = switched off
+    float db0[kNodes] {}, da1[kNodes] {}, da2[kNodes] {}, smooth[kSeg + 1][kNodes] {}, reach[kNodes] {}, lastGain[kNodes] {};
     double cosw[kNodes] {}, alpha[kNodes] {};
     float cut[kBands][kNodes] {};
     Bank banks[2];   // 0 = this path, 1 = the sidechain

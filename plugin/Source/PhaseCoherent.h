@@ -32,10 +32,10 @@
 namespace Coherent
 {
     enum class Kind { peak, lowShelf, highShelf, highPass, highPass12, highPass6, highPass36a, highPass36b,
-                      tilt, lowCut24, highCut24, highCut12, notch, bandPass };   // EQ band types
+                      tilt, lowCut12, lowCut24, highCut24, highCut12, notch, bandPass };   // EQ band types
     inline bool isHighPass (Kind k)
     {
-        return k == Kind::highPass || k == Kind::highPass12 || k == Kind::highPass6 || k == Kind::highPass36a || k == Kind::highPass36b || k == Kind::lowCut24;
+        return k == Kind::highPass || k == Kind::highPass12 || k == Kind::highPass6 || k == Kind::highPass36a || k == Kind::highPass36b || k == Kind::lowCut12 || k == Kind::lowCut24;
     }
     // filters without a gain: they switch in and out by crossfading, not by gain
     inline bool isCut (Kind k) { return isHighPass (k) || k == Kind::highCut24 || k == Kind::highCut12 || k == Kind::notch || k == Kind::bandPass; }
@@ -43,6 +43,14 @@ namespace Coherent
     inline double cutQ (double q) { return 0.70710678 * std::sqrt (juce::jlimit (0.1, 10.0, q) / 0.70710678); }
     // corner shifts: the knob frequency is the -3 dB point of the finished (squared) response
     static constexpr double kLr4Shift = 1.24650, kLr2Shift = 1.55377, kLr6Shift = 1.15829;
+    // The EQ band cuts apply that shift where the digital filter really puts its corner (tan of the
+    // frequency), so the knob stays the -3 dB point all the way up. Shifting in plain Hz is only right low
+    // down: a 12 kHz cut at 48 kHz landed at 16 kHz. (The HPF knob stops at 1 kHz and keeps the plain shift.)
+    inline double warpedShift (double fc, double ratio, double sr)
+    {
+        constexpr double pi = juce::MathConstants<double>::pi;
+        return sr / pi * std::atan (ratio * std::tan (pi * fc / sr));
+    }
 
     // 1st-order high-pass at fc (bilinear), as a biquad with b2 = a2 = 0
     inline void firstOrderHp (double fc, double sr, double& h0, double& a)
@@ -85,13 +93,19 @@ namespace Coherent
                 hpTimesAp (fc / (k == Kind::highPass12 ? kLr2Shift : kLr6Shift), sr, c);
                 return { c[0], c[1], c[2], c[3], c[4] };
             }
+            case Kind::lowCut12:
+            {
+                double c[5];
+                hpTimesAp (warpedShift (fc, 1.0 / kLr2Shift, sr), sr, c);
+                return { c[0], c[1], c[2], c[3], c[4] };
+            }
             case Kind::highPass36a: f.setHighPass (juce::jmin (0.45 * sr, fc / kLr6Shift), 1.0, sr); break;
-            case Kind::lowCut24:    f.setHighPass (juce::jmin (0.45 * sr, fc / kLr4Shift), cutQ (q), sr); break;
-            case Kind::highCut24:   f.setLowPass (juce::jmin (0.45 * sr, fc * kLr4Shift), cutQ (q), sr); break;
+            case Kind::lowCut24:    f.setHighPass (warpedShift (fc, 1.0 / kLr4Shift, sr), cutQ (q), sr); break;
+            case Kind::highCut24:   f.setLowPass (warpedShift (fc, kLr4Shift, sr), cutQ (q), sr); break;
             case Kind::highCut12:
             {
                 // 1st-order low-pass x the 1st-order all-pass with the same pole
-                const double kk = std::tan (juce::MathConstants<double>::pi * juce::jmin (0.45 * sr, fc * kLr2Shift) / sr);
+                const double kk = kLr2Shift * std::tan (juce::MathConstants<double>::pi * fc / sr);
                 const double l = kk / (1.0 + kk), a = (kk - 1.0) / (kk + 1.0);
                 return { l * a, l * (1.0 + a), l, 2.0 * a, a * a };
             }
@@ -136,6 +150,7 @@ namespace Coherent
             case Kind::highPass12:
             case Kind::highPass36a:
             case Kind::highPass36b:
+            case Kind::lowCut12:
             case Kind::lowCut24:
             case Kind::highCut24:
             case Kind::highCut12:
