@@ -10,7 +10,7 @@
 // The whole signal path, independent of the plugin wrapper so the offline
 // render tool (tools/RenderTool.cpp) runs the exact same code the plugin does.
 //
-//  in ─┬─ HPF → pre-sat EQ (mid bell, high shelf) → input coupling (HPFs) → low bump → presence dip
+//  in ─┬─ HPF → pre-sat EQ (mid bell, high shelf, up to 6 more bells) → input coupling (HPFs) → low bump → presence dip
 //      │   → [oversampled to ~384 kHz: input tube stage → coupling cap → Drive(+Odd) gain → output stage]
 //      │   → DC blocker → (Link: mirror of the pre-sat EQ) → (+ Keep lows) → WET strip (EQ → Comp/Mix → fader) ─┐
 //      └─ dry → same oversampling filters (no saturation) → phase-match all-passes → DRY strip ──────────────────┴─ sum → Output
@@ -85,7 +85,7 @@ public:
         float envAmount = 0.0f; // -100..+100 %: envelope follower moves Drive with the input's dynamics
         float envSpeed = 50.0f; // 0..100: slow (follows phrases) .. fast (follows hits)
         EqSettings preEq = [] { EqSettings e; e.lowShelf = false; e.bandOn[0] = false; e.bandOn[2] = false; return e; }();
-                                // pre-saturation EQ: band 2 = mid bell, band 4 = high shelf (1 and 3 unused)
+                                // pre-saturation EQ: band 2 = mid bell, band 4 = high shelf; the others are bells added on the curve
         bool preEqLink = false; // mirror it after the tubes at opposite gain
         float inputDb = 0.0f;   // -24..+24 dB input trim, before everything (auto gain measures before it)
         float mix = 100.0f;     // 0..100 %: linear crossfade dry (0) .. wet (100)
@@ -121,14 +121,16 @@ public:
             juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
         dryOversampler->initProcessing ((size_t) maxBlock);
         jassert (std::abs (dryOversampler->getLatencyInSamples() - oversampler->getLatencyInSamples()) < 1.0e-6f);
-        dryBuf.setSize (channels, maxBlock, false, true, true);
-        scBuf.setSize (2, maxBlock, false, true, true);
-        scRing.setSize (2, (int) std::ceil (oversampler->getLatencyInSamples()) + maxBlock + 8, false, true, true);
-        scRing.clear(); scPos = 0;
         // each path's EQ + comp (the comps run oversampled; both strips always run, so the
         // latency never changes and Dry and Wet stay aligned)
         dryStrip.prepare (sr, channels, maxBlock);
         wetStrip.prepare (sr, channels, maxBlock);
+        dryBuf.setSize (channels, maxBlock, false, true, true);
+        scBuf.setSize (2, maxBlock, false, true, true);
+        scRing.setSize (2, (int) std::ceil (oversampler->getLatencyInSamples()) + maxBlock + 8, false, true, true);
+        scRing.clear(); scPos = 0;
+        refBuf.setSize (channels, maxBlock, false, true, true);
+        refRing.setSize (channels, wetStripLatency() + maxBlock + 8, false, true, true);
 
         ch.assign ((size_t) channels, Channel {});
         hpf[0].stage.prepare (sr, maxBlock, Coherent::Kind::highPass);      // 24 dB/oct
@@ -212,13 +214,15 @@ public:
         preEqF.reset(); postEqF.reset(); preEqF.snap(); postEqF.snap();
         envLin = 0.0f; envAvgDb = -100.0f; envOffset = 0.0f; sampleCount = 0;
         smEnvAmt.setCurrentAndTargetValue (params.envAmount);
+        deltaMix = 0.0f; refStale = true;
     }
 
     // tube-stage oversampling + the channel strips' colour oversampling (same on both paths)
     int getLatencySamples() const
     {
-        return (oversampler ? (int) std::round (oversampler->getLatencyInSamples()) : 0) + wetStrip.getLatencySamples();
+        return (oversampler ? (int) std::round (oversampler->getLatencyInSamples()) : 0) + wetStripLatency();
     }
+    int wetStripLatency() const { return wetStrip.getLatencySamples(); }
 
     void setParams (const Params& p)
     {
@@ -357,7 +361,10 @@ public:
         // (also run while Keep lows needs that clean, time-aligned copy)
         auto dry = juce::dsp::AudioBlock<float> (dryBuf).getSubsetChannelBlock (0, (size_t) nch).getSubBlock (0, (size_t) n);
         auto lows = juce::dsp::AudioBlock<float> (keepBuf).getSubsetChannelBlock (0, (size_t) nch).getSubBlock (0, (size_t) n);
-        const bool cleanChain = dryActive || needKeep;
+        // Delta needs that copy too, as its reference, whether or not the Mix lets it through
+        const bool needRef = deltaOn.load() || deltaMix > 0.0f;
+        auto ref = juce::dsp::AudioBlock<float> (refBuf).getSubsetChannelBlock (0, (size_t) nch).getSubBlock (0, (size_t) n);
+        const bool cleanChain = dryActive || needKeep || needRef;
         if (cleanChain)
         {
             if (dryStale)   // Mix just came off 100 %: start the dry filters from a clean state
@@ -423,6 +430,7 @@ public:
             for (auto& h : hpf) if (h.stage.busy()) h.ap.process (h.stage, dry);
             preEqF.allpassOnOtherPath (dry);
             postEqF.allpassOnOtherPath (dry);
+            if (needRef) ref.copyFrom (dry);
             if (! dryActive) dry.clear();
         }
         else
@@ -491,8 +499,10 @@ public:
 
         // ---- base rate: pre-EQ ----
         auto wetIn = block.getSubsetChannelBlock (0, (size_t) nch);
+        tapPreIn.push (wetIn);
         for (auto& h : hpf) if (h.stage.busy()) h.main.process (h.stage, wetIn);
         preEqF.process (wetIn);
+        tapPreOut.push (wetIn);   // what goes into the tubes
         for (int c = 0; c < nch; ++c)
         {
             auto* x = block.getChannelPointer ((size_t) c);
@@ -708,6 +718,8 @@ public:
         }
         smOut.skip (n);
         autoMeter.store (params.autoGain ? autoApplied : 0.0f);
+        if (needRef) applyDelta (block, ref, nch, n);
+        else refStale = true;
         applyBandSolo (block, nch, n);
         applyBandMutes (block, nch, n);
         storePeaks (block, nch, n, outPeak);     // output meter
@@ -769,6 +781,50 @@ public:
     }
 
 private:
+    // Delta: what you hear minus what you would hear with Glow bypassed, so what's left is exactly
+    // what the plug-in adds and takes away, level changes included (Auto Gain and Output too).
+    // The reference is the clean input before the Input trim, delayed to match and given the phase
+    // Glow itself runs at (the same all-passes that lock Dry to Wet). A plain copy of the input would
+    // leave a lot of clean lows behind that differ only in phase.
+    // The normal output is untouched: this only reads it, and only while Delta is on or fading.
+    void applyDelta (juce::dsp::AudioBlock<float>& block, juce::dsp::AudioBlock<float>& ref, int nch, int n)
+    {
+        const float inv = 1.0f / juce::jmax (1.0e-3f, smIn.getCurrentValue());
+        if (refStale)
+        {
+            wetStrip.resetReference(); dryStrip.resetReference();
+            refRing.clear(); refPos = 0;
+            refGain = inv;
+            refWarm = (int) (0.06 * sr);   // its filters settle before it is let in
+            refStale = false;
+        }
+        dryStrip.allpassOnReference (ref);
+        wetStrip.allpassOnReference (ref);
+        const bool want = deltaOn.load();
+        const float step = (float) (1.0 / (0.02 * sr)) * (want ? 1.0f : -1.0f);
+        const int len = refRing.getNumSamples(), d = wetStripLatency(), hold = want ? juce::jmin (n, refWarm) : 0;
+        const float gStep = (inv - refGain) / (float) n, m0 = deltaMix;
+        for (int c = 0; c < nch; ++c)
+        {
+            auto* y = block.getChannelPointer ((size_t) c);
+            const auto* x = ref.getChannelPointer ((size_t) c);
+            auto* ring = refRing.getWritePointer (c);
+            float m = m0, g = refGain;
+            for (int i = 0; i < n; ++i)
+            {
+                g += gStep;
+                const int w = (refPos + i) % len;
+                ring[w] = x[i] * g;
+                if (i >= hold) m = juce::jlimit (0.0f, 1.0f, m + step);
+                y[i] -= m * ring[(w - d + len) % len];
+            }
+            deltaMix = m;
+        }
+        refPos = (refPos + n) % len;
+        refGain = inv;
+        refWarm -= hold;
+    }
+
     // The oversampled nonlinearity for the IRON / TAPE / DIODE types, and for any type
     // switch (old and new core run side by side for 25 ms and crossfade). Tube alone uses the
     // loop in process(), untouched.
@@ -953,7 +1009,7 @@ private:
     {
         const int packed = eqMutes.load(), path = packed / 256, mask = packed & 255;
         if (path > 0) mutePath = path;   // (stays known while the last one fades out)
-        const EqSettings& e = mutePath == 1 ? params.dry.eq : params.wet.eq;
+        const EqSettings& e = mutePath == 1 ? params.dry.eq : mutePath == 2 ? params.wet.eq : params.preEq;
         for (int b = 0; b < EqSettings::kBands; ++b)
         {
             auto& mu = mutes[(size_t) b];
@@ -1023,7 +1079,10 @@ private:
     }
 
 public:
-    // UI: solo an EQ band (path 1 = Dry EQ, 2 = Wet EQ, 3 = pre EQ; band 0..3), or -1 = off
+    // UI: Delta on/off. For listening only, like solo: not saved, and off when the window closes.
+    void setDelta (bool on) { deltaOn.store (on); }
+    bool getDelta() const { return deltaOn.load(); }
+    // UI: solo an EQ band (path 1 = Dry EQ, 2 = Wet EQ, 3 = pre EQ; band 0..7), or -1 = off
     // EQ band mutes: takes those bands' parts of the spectrum out of the output, the opposite of solo.
     // For listening only, like solo (not saved, and off when the window closes). bit b = band b.
     void setEqMutes (int path, int mask) { eqMutes.store (path > 0 ? path * 256 + (mask & 255) : 0); }
@@ -1048,6 +1107,11 @@ private:
     std::unique_ptr<juce::dsp::Oversampling<float>> dryOversampler;
     juce::AudioBuffer<float> dryBuf, scBuf, scRing;   // scRing: the sidechain's delay line
     int scPos = 0;
+    juce::AudioBuffer<float> refBuf, refRing;   // Delta's reference, and its delay to line up with the strips
+    std::atomic<bool> deltaOn { false };
+    float deltaMix = 0.0f, refGain = 1.0f;
+    int refPos = 0, refWarm = 0;
+    bool refStale = true;
     std::atomic<bool> scPresent { false };
     ChannelStrip dryStrip, wetStrip;
 
@@ -1056,7 +1120,7 @@ public:
     float dryGainReductionDb() const { return dryStrip.getGainReductionDb(); }
     float wetGainReductionDb() const { return wetStrip.getGainReductionDb(); }
     bool hasSidechain() const { return scPresent.load(); }
-    SpectrumTap tapSc;
+    SpectrumTap tapSc, tapPreIn, tapPreOut;   // sidechain; before the HPF + pre-sat EQ, and after them
     ChannelStrip& strip (bool wet) { return wet ? wetStrip : dryStrip; }
     float dryMakeupDb() const { return dryStrip.getMakeupDb(); }
     float wetMakeupDb() const { return wetStrip.getMakeupDb(); }

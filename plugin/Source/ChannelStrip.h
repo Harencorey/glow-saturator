@@ -735,6 +735,9 @@ public:
         eq.plan (s.eq, allowed, (int) block.getNumSamples(), coherent);
     }
     SpectrumTap tapPre, tapPost;
+    // Delta's reference: this path's EQ as an all-pass, with its own state (see GlowDSP::applyDelta)
+    void allpassOnReference (juce::dsp::AudioBlock<float>& block) { eq.allpassOnKeepPath (block); }
+    void resetReference() { eq.resetKeepAllpass(); }
     float dynGainDb (int b) const { return eq.dynGainDb (b); }
     float spectralCutDb (int node) const { return eq.spectralCutDb (node); }
 

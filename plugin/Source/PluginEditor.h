@@ -102,6 +102,10 @@ private:
     void showType (int t);   // highlights the button and sets the type-specific help text
     std::unique_ptr<juce::ParameterAttachment> slopeAttach;
     EqCurve preCurve;
+    juce::TextButton preEdit { "EDIT" }, preRta { "RTA" };
+    int preRtaState = -1;      // what the small curve's analyser is set up for: 0 off, 1 on, 2 lent to the big editor
+    void applyPreAnalyser();
+    bool preOpen() const { return panel != nullptr && panelPrefix == "pre"; }
     // SATURATION
     Knob drive, even, odd, density, envAmount, envSpeed;
     // MIX & MASTER
@@ -124,6 +128,7 @@ private:
     // bottom strip
     Knob input, output;
     ToggleParam autoGain;
+    juce::TextButton delta { "DELTA" };
     // header
     PresetBar presetBar;
     juce::TextButton abA { "A" }, abB { "B" };

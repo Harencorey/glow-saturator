@@ -60,6 +60,8 @@ public:
     float takeOutPeak (int c) { return dsp.takeOutPeak (c); }
     void setEqMutes (int path, int mask) { dsp.setEqMutes (path, mask); }
     void setEqSolo (int path, int band) { dsp.setEqSolo (path, band); }
+    void setDelta (bool on) { dsp.setDelta (on); }   // for listening only: not a parameter, not saved
+    bool getDelta() const { return dsp.getDelta(); }
     void nudgeAutoGain() { dsp.requestAutoRematch(); }
     float dryGainReductionDb() const { return dsp.dryGainReductionDb(); }
     float wetGainReductionDb() const { return dsp.wetGainReductionDb(); }
@@ -68,8 +70,10 @@ public:
     // analyser + dynamic EQ readouts
     ChannelStrip& strip (bool wet) { return dsp.strip (wet); }
     SpectrumTap& sidechainTap() { return dsp.tapSc; }
+    SpectrumTap& preEqTap (bool after) { return after ? dsp.tapPreOut : dsp.tapPreIn; }
     bool hasSidechain() const { return dsp.hasSidechain(); }
-    bool showAnalyser = true;   // message thread; remembered while the plug-in is loaded
+    std::atomic<bool> showAnalyser { true };      // Dry / Wet EQ; remembered while the plug-in is loaded
+    std::atomic<bool> showPreAnalyser { true };   // pre-sat EQ; saved with the session, like the window size
     float autoGainDb() const { return dsp.getAutoGainDb(); }
     float takeDrivenness() { return dsp.takeDrivenness(); }
     float modulatedDrive() const { return dsp.getModulatedDrive(); }
@@ -91,6 +95,8 @@ private:
     std::atomic<float>* pOutput = nullptr, * pAuto = nullptr, * pEnvAmt = nullptr, * pEnvSpeed = nullptr;
     std::atomic<float>* pInput = nullptr, * pMix = nullptr;
     std::map<std::string, std::atomic<float>*> preEqP;
+    struct PreBand { std::atomic<float>* f = nullptr, * g = nullptr, * q = nullptr, * on = nullptr; };
+    std::array<PreBand, EqSettings::kBands> preExtra;   // the added pre-sat bands (slots 2 and 4, M and H, stay empty here)
 
     // raw parameter pointers for one channel strip ("dry" or "wet")
     struct StripParams

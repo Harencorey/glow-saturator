@@ -12,6 +12,7 @@
 #include "GlowDSP.h"
 
 static int mutePath = 2, muteMask = 0;   // EQ band mutes
+static bool delta = false;               // delta=1: the output minus the clean input
 
 int main (int argc, char** argv)
 {
@@ -109,6 +110,16 @@ int main (int argc, char** argv)
         else if (key == "peqHQ")   p.preEq.q[3] = v;
         else if (key == "peqHF")   p.preEq.freq[3] = v;
         else if (key == "peqHG")   p.preEq.gain[3] = v;
+        else if (key.length() == 5 && key.startsWith ("pre") && key[4] >= '1' && key[4] <= '8')   // any pre-sat band: preF5= preG5= preQ5= preB5=
+        {
+            const int b = key[4] - '1';
+            if      (key[3] == 'F') p.preEq.freq[b] = v;
+            else if (key[3] == 'G') p.preEq.gain[b] = v;
+            else if (key[3] == 'Q') p.preEq.q[b] = v;
+            else if (key[3] == 'B') p.preEq.bandOn[b] = v > 0.5f;
+            else return false;
+        }
+        else if (key == "delta")   delta = v > 0.5f;
         else if (key == "xmix")    { p.mix = v; explicitMix = true; }   // new Mix knob (0..100 %)
         else if (key == "inDb")    p.inputDb = v;
         else if (key == "rematch") rematch = v > 0.5f;
@@ -152,6 +163,7 @@ int main (int argc, char** argv)
     dsp.setParams (withMix (p));
     dsp.testSolo = solo;
     dsp.setEqSolo (bsPath, bsBand);
+    dsp.setDelta (delta);
     if (muteMask > 0) dsp.setEqMutes (mutePath, muteMask);
     const int lat = dsp.getLatencySamples();
 
@@ -178,6 +190,7 @@ int main (int argc, char** argv)
             for (auto& arg : points[nextPoint].second) apply (arg);
             dsp.setParams (withMix (p));
             dsp.setEqSolo (bsPath, bsBand);
+            dsp.setDelta (delta);
             if (rematch) { dsp.requestAutoRematch(); rematch = false; }
             ++nextPoint;
         }

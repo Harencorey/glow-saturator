@@ -1,7 +1,7 @@
 // Drives the real GlowProcessor (as a host would) to check timing: an impulse must come out
 // at the reported latency both when processing and when bypassed, including across a toggle.
 #include "PluginProcessor.h"
-#include "ModulePanels.h"
+#include "PluginEditor.h"
 #include "ParamsV0133.h"
 
 static int impulsePosition (const juce::AudioBuffer<float>& b, int ch)
@@ -86,7 +86,7 @@ int main()
     }
     {   // band types: the picker, the older Shelf switches, and delete putting everything back
         GlowProcessor p;
-        bool keepOn = false;
+        std::atomic<bool> keepOn { false };
         EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [] { return 48000.0; },
                        [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &keepOn });
         panel.setSize (1100, 440);
@@ -142,6 +142,77 @@ int main()
         }
         std::printf ("EQ window: 8 points added where clicked, a 9th ignored, all removed  %s\n", good ? "OK" : "FAIL");
         ok &= good;
+    }
+    {   // the pre-sat EQ: M and H stay, six more bells by double-clicking, in the small curve and in the big editor
+        auto check = [&ok] (bool c, const char* what) { std::printf ("  %-62s %s\n", what, c ? "OK" : "FAIL"); ok &= c; };
+        std::printf ("pre-sat EQ:\n");
+        for (bool big : { false, true })
+        {
+            GlowProcessor p; EqCurve c (p.apvts, "pre"); c.clean = big; c.setSize (big ? 1000 : 336, big ? 400 : 78);
+            auto count = [&c] { const auto e = c.read(); int n = 0; for (int b = 0; b < EqSettings::kBands; ++b) n += c.present (e, b); return n; };
+            auto dbl = [&c] (juce::Point<float> pos, bool right = false)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                for (int clicks = 1; clicks <= (right ? 1 : 2); ++clicks)
+                {
+                    const juce::MouseEvent ev (juce::Desktop::getInstance().getMainMouseSource(), pos, right ? juce::ModifierKeys::rightButtonModifier : juce::ModifierKeys::leftButtonModifier,
+                                               0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &c, &c, now, pos, now, clicks, false);
+                    c.mouseDown (ev); if (clicks == 2) c.mouseDoubleClick (ev); c.mouseUp (ev);
+                }
+                for (int k = 0; k < 40; ++k) c.refresh();
+            };
+            int picked = -1; c.onSelect = [&picked] (int b) { picked = b; };
+            c.refresh();
+            bool good = count() == 2;
+            const float w = (float) c.getWidth(), h = (float) c.getHeight();
+            for (int i = 0; i < 6; ++i)
+            {
+                const juce::Point<float> pos (w * (0.08f + 0.15f * (float) i), h * 0.25f);
+                picked = -1; c.addBand (pos);
+                good = good && count() == 3 + i && picked >= 0 && picked != 1 && picked != 3 && c.pointOf (picked).getDistanceFrom (pos) < 1.5f;
+                for (int k = 0; k < 40; ++k) c.refresh();
+            }
+            c.addBand ({ w * 0.5f, h * 0.8f }); good = good && count() == 8 && c.read().on;
+            check (good, big ? "big editor: 6 bands added where clicked, a 7th ignored" : "small curve: 6 bands added where clicked, a 7th ignored");
+            for (int b : { 0, 2, 4, 5, 6, 7 }) dbl (c.pointOf (b), true);
+            const auto e = c.read();
+            good = count() == 2 && ! e.bandOn[0] && ! e.bandOn[2] && e.bandOn[1] && e.bandOn[3];
+            dbl ({ w * 0.3f, h * 0.8f }); good = good && count() == 3;                        // a real double-click
+            dbl (c.pointOf (1)); good = good && ! c.read().bandOn[1] && count() == 3;         // on M: bypass, as before
+            check (good, "  right-click deletes, double-click adds, M still bypasses");
+        }
+        GlowProcessor p; std::atomic<bool> on { true };
+        EqPanel panel (p.apvts, "pre", "PRE-SAT", EqPanel::Live { &p.preEqTap (false), &p.preEqTap (true), nullptr, [] { return 48000.0; }, {}, {}, [] { return false; }, &on });
+        panel.setSize (1100, 440);
+        int solo = -2, mute = -1; panel.setSoloHandler ([&solo] (int b) { solo = b; }); panel.setMuteHandler ([&mute] (int m) { mute = m; });
+        auto click = [&panel] (const juce::String& text)
+        {
+            std::function<bool (juce::Component&)> find = [&] (juce::Component& c)
+            {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b != nullptr && b->getButtonText() == text && b->onClick) { b->onClick(); return true; }
+                for (auto* k : c.getChildren()) if (find (*k)) return true;
+                return false;
+            };
+            return find (panel);
+        };
+        for (int b = 0; b < EqSettings::kBands; ++b) { panel.pick (b); panel.refresh(); }
+        panel.pick (1); bool good = click ("S") && solo == 1 && click ("M") && mute == 2;
+        solo = -2; panel.relisten(); good = good && solo == 1;
+        good = good && click ("S") && solo == -1;
+        check (good, "big editor: every band picks, Solo latches and lets go, Mute works");
+        {   // the window as a whole: the feed goes back to the small curve, Delta ends with the window
+            GlowProcessor q; q.setPlayConfigDetails (2, 2, 48000.0, 512); q.prepareToPlay (48000.0, 512);
+            std::unique_ptr<juce::AudioProcessorEditor> ed (q.createEditor()); auto* glow = dynamic_cast<GlowEditor*> (ed.get());
+            auto feeds = [&q] { juce::AudioBuffer<float> b (2, 512); b.clear(); juce::MidiBuffer m; for (bool a : { false, true }) q.preEqTap (a).pull ([] (float) {});
+                                q.processBlock (b, m); int n = 0; for (bool a : { false, true }) q.preEqTap (a).pull ([&n] (float) { ++n; }); return n == 1024; };
+            bool fed = feeds(); glow->togglePanel ("pre", ModuleIcon::Kind::eq); fed = fed && feeds();
+            glow->togglePanel ("pre", ModuleIcon::Kind::eq); fed = fed && feeds(); glow->togglePanel ("wet", ModuleIcon::Kind::eq); fed = fed && feeds();
+            q.setDelta (true); ed.reset();
+            check (fed && ! feeds() && ! q.getDelta(), "analyzer follows whichever pre EQ view is open; closing ends it and Delta");
+            q.showPreAnalyser = false; q.setDelta (true); juce::MemoryBlock mb; q.getStateInformation (mb);
+            GlowProcessor r; r.setStateInformation (mb.getData(), (int) mb.getSize());
+            check (! r.showPreAnalyser && ! r.getDelta(), "analyzer off is remembered in the session, Delta never is");
+        }
     }
     {   // every EQ design the knobs (and dynamics on top) can reach is stable, and close to the analog curve
         int bad = 0, total = 0; double err = 0.0;
@@ -434,7 +505,7 @@ int main()
             check (heard && good, "closing the window ends every solo and mute, Shift-drag too");
         }
         {   // the analyser follows the host's sample rate while the window is open
-            GlowProcessor p; bool on = true; double rate = 48000.0;
+            GlowProcessor p; std::atomic<bool> on { true }; double rate = 48000.0;
             EqPanel panel (p.apvts, "wet", "WET", EqPanel::Live { &p.strip (true).tapPre, &p.strip (true).tapPost, &p.sidechainTap(), [&rate] { return rate; },
                            [] (int) { return 0.0f; }, [] (int) { return 0.0f; }, [] { return false; }, &on });
             panel.setSize (1100, 440); panel.refresh(); bool good = std::abs (panel.analyserRate() - 48000.0) < 1.0;

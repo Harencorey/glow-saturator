@@ -20,6 +20,7 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+option(GLOW_COPY_PLUGIN "Install the built plug-ins into the user's plug-in folder" ON)   # OFF: build without touching what's installed
 set(GLOW_FORMATS VST3 Standalone)
 if(APPLE)
     list(APPEND GLOW_FORMATS AU)
@@ -35,7 +36,7 @@ juce_add_plugin(Glow
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE          # installs into ~/Library/Audio/Plug-Ins on macOS
+    COPY_PLUGIN_AFTER_BUILD ${GLOW_COPY_PLUGIN}          # installs into ~/Library/Audio/Plug-Ins on macOS
     AU_MAIN_TYPE kAudioUnitType_Effect
     VST3_CATEGORIES Fx Distortion)
 

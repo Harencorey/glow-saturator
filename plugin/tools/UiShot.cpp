@@ -38,6 +38,15 @@ int main (int argc, char** argv)
         auto f = dir.getChildFile (name); f.deleteFile();
         juce::FileOutputStream os (f); juce::PNGImageFormat().writeImageToStream (img, os);
     };
+    if (argc > 2 && juce::String (argv[2]) == "pre")   // the pre-sat EQ: as it starts, with bands added, and in the big editor
+    {
+        set ("driveType", 0); set ("wetEqOn", 0); set ("wetCompOn", 0); shot ("ui_pre_start.png");
+        set ("hpf", 60); set ("preEqOn", 1); set ("preEqGain2", 4); set ("preEqGain4", -5); set ("preEqBand1On", 1); set ("preEqFreq1", 180); set ("preEqGain1", -6); set ("preEqQ1", 2);
+        set ("preEqBand5On", 1); set ("preEqFreq5", 3200); set ("preEqGain5", 7); set ("preEqQ5", 3); set ("preEqLink", 1);
+        p.setDelta (true); shot ("ui_pre_bands.png");
+        glow->togglePanel ("pre", ModuleIcon::Kind::eq); shot ("ui_pre_big.png");
+        return 0;
+    }
     shot ("ui_main.png");
     if (argc > 2) { set ("wetEqLowShelf", 1); for (auto* id : { "wetEqGain1", "wetEqGain3", "wetEqGain4", "wetEqGain5", "wetEqDynRange1", "wetEqBand5On" }) set (id, 0); }   // empty EQ
     glow->togglePanel ("wet", ModuleIcon::Kind::eq);   shot ("ui_eq.png");

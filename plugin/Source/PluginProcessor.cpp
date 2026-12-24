@@ -27,6 +27,12 @@ GlowProcessor::GlowProcessor()
     for (auto id : { "preEqOn", "preEqLink", "preEqFreq2", "preEqGain2", "preEqQ2", "preEqFreq4", "preEqGain4", "preEqQ4",
                      "preEqBand2On", "preEqBand4On" })
         preEqP[id] = apvts.getRawParameterValue (id);
+    for (int b : { 0, 2, 4, 5, 6, 7 })
+    {
+        const juce::String n (b + 1);
+        preExtra[(size_t) b] = { apvts.getRawParameterValue ("preEqFreq" + n), apvts.getRawParameterValue ("preEqGain" + n),
+                                 apvts.getRawParameterValue ("preEqQ" + n), apvts.getRawParameterValue ("preEqBand" + n + "On") };
+    }
     dryParams.bind (apvts, "dry");
     wetParams.bind (apvts, "wet");
     presets.upgrade = [] (std::map<juce::String, float>& v) { upgradeLegacyValues (v); };
@@ -291,6 +297,22 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlowProcessor::createLayout(
             addNew (l, id ("EqDynSens" + n), B + " Spectral Sensitivity", { 0.0f, 100.0f, 0.1f }, def.dynSens[b], pct);
         }
     }
+    // Added after private test build 0.1.201, so on a hint of their own: sessions made with it keep their
+    // automation order as well. Bells only: MIRROR needs a band that has an exact opposite.
+    constexpr int kPreBandsHint = 3;
+    {
+        const EqSettings def;
+        for (int b : { 0, 2, 4, 5, 6, 7 })
+        {
+            const String n (b + 1), B = "Pre EQ " + n;
+            addFloat (l, ("preEqFreq" + n).toStdString(), B + " Freq", freqRange (20.0f, 20000.0f, 1000.0f), def.freq[b], hz, kPreBandsHint);
+            addFloat (l, ("preEqGain" + n).toStdString(), B + " Gain", { -15.0f, 15.0f, 0.01f }, 0.0f, db, kPreBandsHint);
+            NormalisableRange<float> qr (0.1f, 10.0f, 0.001f);
+            qr.setSkewForCentre (1.0f);
+            addFloat (l, ("preEqQ" + n).toStdString(), B + " Q", qr, 1.0f, qText, kPreBandsHint);
+            l.add (std::make_unique<AudioParameterBool> (ParameterID { "preEqBand" + n + "On", kPreBandsHint }, B + " On", false));
+        }
+    }
     return l;
 }
 
@@ -371,14 +393,15 @@ void GlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
         auto v = [this] (const char* id) { return preEqP[id]->load(); };
         auto& e = p.preEq;
         e.on = v ("preEqOn") > 0.5f;
-        e.freq[0] = 100.0f;           e.gain[0] = 0.0f;              e.q[0] = 0.7f;   // unused (the HPF covers the lows)
         e.freq[1] = v ("preEqFreq2"); e.gain[1] = v ("preEqGain2"); e.q[1] = v ("preEqQ2");
-        e.freq[2] = 2500.0f;          e.gain[2] = 0.0f;              e.q[2] = 1.0f;   // unused band
         e.freq[3] = v ("preEqFreq4"); e.gain[3] = v ("preEqGain4"); e.q[3] = v ("preEqQ4");
         e.lowShelf = false;
         e.highShelf = true;
-        e.bandOn[0] = false;
-        e.bandOn[2] = false;
+        for (int b : { 0, 2, 4, 5, 6, 7 })   // the bells added on the curve
+        {
+            const auto& x = preExtra[(size_t) b];
+            e.freq[b] = x.f->load(); e.gain[b] = x.g->load(); e.q[b] = x.q->load(); e.bandOn[b] = x.on->load() > 0.5f;
+        }
         e.bandOn[1] = v ("preEqBand2On") > 0.5f;
         e.bandOn[3] = v ("preEqBand4On") > 0.5f;
         p.preEqLink = v ("preEqLink") > 0.5f;
@@ -411,6 +434,7 @@ void GlowProcessor::getStateInformation (juce::MemoryBlock& dest)
     if (auto xml = apvts.copyState().createXml())
     {
         xml->setAttribute ("uiScale", (double) uiScale);
+        xml->setAttribute ("uiPreRta", showPreAnalyser.load() ? 1 : 0);
         copyXmlToBinary (*xml, dest);
     }
 }
@@ -422,6 +446,8 @@ void GlowProcessor::setStateInformation (const void* data, int size)
         {
             uiScale = (float) juce::jlimit (0.7, 1.5, xml->getDoubleAttribute ("uiScale", 0.9));
             xml->removeAttribute ("uiInput"); xml->removeAttribute ("uiMixer"); xml->removeAttribute ("uiScale");
+            showPreAnalyser = xml->getBoolAttribute ("uiPreRta", true);
+            xml->removeAttribute ("uiPreRta");
             auto tree = juce::ValueTree::fromXml (*xml);
             {   // older sessions: convert, and give every parameter the file doesn't mention its default
                 std::map<juce::String, float> v;

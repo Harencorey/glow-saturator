@@ -312,7 +312,7 @@ void GlowEditor::LampButton::paintButton (Graphics& g, bool over, bool)
 
 //==============================================================================
 GlowEditor::GlowEditor (GlowProcessor& p)
-    : AudioProcessorEditor (p), proc (p), preCurve (p.apvts, "pre", { 1, 3 }), presetBar (p.presets)
+    : AudioProcessorEditor (p), proc (p), preCurve (p.apvts, "pre"), presetBar (p.presets)
 {
     setLookAndFeel (&lnf);
     auto& s = proc.apvts;
@@ -404,16 +404,26 @@ GlowEditor::GlowEditor (GlowProcessor& p)
     body.addAndMakeVisible (preEqLamp);
     preEqLampAttach = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (s, "preEqOn", preEqLamp);
     preEqLamp.setTooltip ("Pre-saturation EQ on/off (dragging a point switches it on)");
-    preCurve.names = { "M", "H" };
-    preCurve.fixedHighShelf = true;
     preCurve.axisOutside = true;
-    preCurve.attachHpf (s.getParameter ("hpf"), s.getRawParameterValue ("hpfSlopeSel"), s.getRawParameterValue ("keepLows"),
-                        s.getRawParameterValue ("preEqLink"));
-    preCurve.onSolo = [this] (int band) { proc.setEqSolo (3, band); };
-    preCurve.setTooltip ("What goes into the tubes. M = mid bell, H = high shelf, HP = the high-pass. Drag a point: frequency + gain. "
-                         "Cmd-drag: Q. Option-drag: frequency only. Hold Shift: solo the band. Double-click: bypass the band "
-                         "(the HP point: Off). Option-double-click: gain to 0 dB.");
+    preCurve.onSolo = [this] (int band)
+    {
+        if (band < 0 && panel != nullptr) panel->relisten();   // hand back to a band soloed in the open editor
+        else proc.setEqSolo (3, band);
+    };
+    preCurve.onSelect = [this] (int band) { if (preOpen()) panel->pick (band); };
+    preCurve.setTooltip ("What goes into the tubes. M = mid bell, H = high shelf, HP = the high-pass. Double-click an empty spot: add a band "
+                         "(up to 6 more). Drag a point: frequency + gain. Cmd-drag or scroll: Q. Option-drag: frequency only. Hold Shift: solo "
+                         "the band. Right-click: delete it (M and H go flat). Double-click a point: bypass it (the HP point: Off). "
+                         "Option-double-click: gain to 0 dB. EDIT opens the big version.");
     body.addAndMakeVisible (preCurve);
+    preEdit.setTooltip ("Open the pre-saturation EQ in the big editor, with Q knobs and Solo / Mute buttons like the Dry and Wet EQ");
+    preEdit.onClick = [this] { togglePanel ("pre", ModuleIcon::Kind::eq); };
+    body.addAndMakeVisible (preEdit);
+    preRta.setClickingTogglesState (true);
+    preRta.setTooltip ("Live spectrum behind the curve, on or off. Filled: what goes into the tubes (after the high-pass and this EQ). "
+                       "Thin line: before them.");
+    preRta.onClick = [this] { proc.showPreAnalyser = preRta.getToggleState(); applyPreAnalyser(); };
+    body.addAndMakeVisible (preRta);
 
     // ---- MIX & MASTER
     mix.setup (body, s, "mix", "MIX", 100.0, 11.0f);
@@ -443,6 +453,14 @@ GlowEditor::GlowEditor (GlowProcessor& p)
         input.slider.valueFromTextFunction = [this, prev] (const String& t) { proc.nudgeAutoGain(); return prev (t); };
     autoGain.setup (body, s, "autoGain", "AUTO");
     autoGain.button.getProperties().set ("lamp", true);
+    delta.setClickingTogglesState (true);
+    delta.setColour (TextButton::buttonOnColourId, GlowLookAndFeel::yellow);
+    delta.setToggleState (proc.getDelta(), dontSendNotification);
+    delta.setTooltip ("DELTA: hear only what Glow is changing, i.e. its output minus your original sound (lined up in time and phase). "
+                      "Level changes count too, so leave AUTO on or you'll hear more of the original in it. For listening only: it isn't "
+                      "saved, and it switches off when you close this window.");
+    delta.onClick = [this] { proc.setDelta (delta.getToggleState()); };
+    body.addAndMakeVisible (delta);
 
     // ---- header
     for (auto* b : { &abA, &abB })
@@ -483,6 +501,7 @@ GlowEditor::GlowEditor (GlowProcessor& p)
     sendLookAndFeelChange(); // re-skin value boxes created before the knobs were parented
     uiScale = proc.uiScale;
     applyLayout();
+    applyPreAnalyser();
     startTimerHz (30);
 }
 
@@ -495,6 +514,8 @@ GlowEditor::~GlowEditor()
     // solo and mute are for listening through this window only: closing it lets go of them all,
     // a Shift-drag that never saw its mouse-up included
     preCurve.onSolo = nullptr;
+    proc.setDelta (false);
+    for (bool after : { false, true }) proc.preEqTap (after).setOn (false);
     proc.setEqMutes (0, 0);
     proc.setEqSolo (0, -1);
     setLookAndFeel (nullptr);
@@ -539,8 +560,15 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
     closePanel();
     if (same) return;
 
-    const String name = prefix == "dry" ? "DRY" : "WET";
-    if (kind == ModuleIcon::Kind::eq)
+    const String name = prefix == "dry" ? "DRY" : prefix == "wet" ? "WET" : "PRE-SAT";
+    if (prefix == "pre")
+    {
+        panelPrefix = prefix;
+        panel = std::make_unique<EqPanel> (proc.apvts, prefix, name, EqPanel::Live {
+                     &proc.preEqTap (false), &proc.preEqTap (true), nullptr, [this] { return proc.getSampleRate(); },
+                     {}, {}, [] { return false; }, &proc.showPreAnalyser });
+    }
+    else if (kind == ModuleIcon::Kind::eq)
         panel = std::make_unique<EqPanel> (proc.apvts, prefix, name, EqPanel::Live {
                      &proc.strip (prefix == "wet").tapPre, &proc.strip (prefix == "wet").tapPost, &proc.sidechainTap(),
                      [this] { return proc.getSampleRate(); },
@@ -556,7 +584,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
     panelKind = kind;
     if (kind == ModuleIcon::Kind::eq)
     {
-        const int path = prefix == "dry" ? 1 : 2;
+        const int path = prefix == "dry" ? 1 : prefix == "wet" ? 2 : 3;
         panel->setSoloHandler ([this, path] (int band) { proc.setEqSolo (path, band); });
         panel->setMuteHandler ([this, path] (int mask) { proc.setEqMutes (path, mask); });
     }
@@ -564,6 +592,7 @@ void GlowEditor::togglePanel (const String& prefix, ModuleIcon::Kind kind)
                                                          { if (sp != nullptr) sp->closePanel(); }); };
     body.addAndMakeVisible (*panel);
     panel->sendLookAndFeelChange();
+    applyPreAnalyser();   // one reader at a time: the big pre-sat graph takes the feed over from the small one
     applyLayout();     // the drawer opens under the main controls
     panel->refresh();
 }
@@ -577,7 +606,22 @@ void GlowEditor::closePanel()
         body.removeChildComponent (panel.get());
         panel.reset();
         applyLayout();
+        applyPreAnalyser();   // the big pre-sat graph switched its feed off on the way out
     }
+}
+
+void GlowEditor::applyPreAnalyser()
+{
+    const bool on = proc.showPreAnalyser.load();
+    const double sr = proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0;
+    preRta.setToggleState (on, dontSendNotification);
+    preEdit.setToggleState (preOpen(), dontSendNotification);
+    const int want = preOpen() ? 2 : on ? 1 : 0;
+    if (want == preRtaState && std::abs (sr - preCurve.analyserRate()) < 0.01) return;
+    preRtaState = want;
+    if (want < 2) for (bool after : { false, true }) proc.preEqTap (after).setOn (on);
+    if (want == 1) preCurve.setAnalyser (&proc.preEqTap (false), &proc.preEqTap (true), nullptr, sr);
+    else           preCurve.setAnalyser (nullptr, nullptr, nullptr, sr);
 }
 
 bool GlowEditor::affectsLevel (int index) const
@@ -677,7 +721,9 @@ void GlowEditor::timerCallback()
     abA.setToggleState (proc.getAB() == 0, dontSendNotification);
     abB.setToggleState (proc.getAB() == 1, dontSendNotification);
 
+    applyPreAnalyser();
     preCurve.refresh();
+    delta.setToggleState (proc.getDelta(), dontSendNotification);
     bool anyModule = false;
     for (auto* pm : { &dryMods, &wetMods })
     {
@@ -900,7 +946,7 @@ void GlowEditor::paintBody (Graphics& g)
         g.setFont (FontOptions (11.0f).withKerningFactor (0.3f));
         g.drawText ("TYPE", tb.getX() - 52, tb.getY(), 44, tb.getHeight(), Justification::centredRight);
     }
-    // ---- bottom strip: INPUT | OUTPUT  AUTO
+    // ---- bottom strip: INPUT | OUTPUT  AUTO  DELTA
     g.setColour (Colour (0xff2a2622));
     g.fillRect (bottomArea.getX() + 140, bottomArea.getY() + 4, 1, 22);
 
@@ -1007,6 +1053,8 @@ void GlowEditor::applyLayout()
         const auto L = leftCard;
         preEqLamp.setBounds (L.getX() + 10, L.getY() + 9, 20, 20);
         preEqLink.button.setBounds (L.getRight() - 86, L.getY() + 8, 72, 24);
+        preRta.setBounds (L.getRight() - 132, L.getY() + 8, 42, 24);
+        preEdit.setBounds (L.getRight() - 182, L.getY() + 8, 46, 24);
         preCurve.setBounds (L.getX() + 22, L.getY() + 42, L.getWidth() - 44, 78);
         knobAt (hpf, rel (L, L.getWidth() / 2, kLine + 6), 130, 16, labelAt ({ 0, -100 }));
         hpf.label.setVisible (false);   // the range labels and the curve say what it is
@@ -1059,10 +1107,11 @@ void GlowEditor::applyLayout()
     // ---- bottom strip (right): INPUT knob | OUTPUT knob, AUTO
     {
         const int R = mixCard.getRight(), cy = top + kCardH + 34;
-        bottomArea = { R - 316, cy - 17, 320, 34 };
-        knobAt (input, { R - 240, cy - 4 }, 44, 13, { R - 316, cy - 11, 48, 14 });
-        knobAt (output, { R - 156, cy - 4 }, 44, 13, { R - 130, cy - 11, 56, 14 });
-        autoGain.button.setBounds (R - 70, cy - 14, 74, 28);
+        bottomArea = { R - 376, cy - 17, 380, 34 };
+        knobAt (input, { R - 300, cy - 4 }, 44, 13, { R - 376, cy - 11, 48, 14 });
+        knobAt (output, { R - 216, cy - 4 }, 44, 13, { R - 190, cy - 11, 56, 14 });
+        autoGain.button.setBounds (R - 130, cy - 14, 68, 28);
+        delta.setBounds (R - 58, cy - 14, 59, 28);
         // drive TYPE: centred under the Drive knob, its label to the left
         const int tw = 64, tg = 4, groupW = kNumTypes * tw + (kNumTypes - 1) * tg, tx0 = centreCard.getCentreX() - groupW / 2;
         for (int i = 0; i < kNumTypes; ++i)
